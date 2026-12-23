@@ -1,0 +1,16 @@
+/target/
+/vendor/argus/target/
+/dist/
+/data/
+.vscode/
+.idea/
+*.pdb
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+*.lock
+
+# Keep lockfiles tracked for reproducible builds
+!Cargo.lock
+!vendor/argus/Cargo.lock
