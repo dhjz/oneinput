@@ -776,7 +776,7 @@ mod tests {
     #[test]
     fn test_build_and_mmap_roundtrip_with_skip_build_dirs() {
         let mut cfg = AppConfig::default();
-        cfg.search_roots = vec![r"d:\rust\workspace\OneInput".to_string()];
+        cfg.search_roots = vec![env!("CARGO_MANIFEST_DIR").to_string()];
         cfg.skip_build_dirs = true;
 
         let tmp_dir = std::env::temp_dir().join("oneinput_arke_build_test");
