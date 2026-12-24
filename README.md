@@ -2,7 +2,7 @@
 
 > A lightweight, pure CPU-rendered native Windows taskbar universal input bar (Rust + CPUI 0.4.3 + DirectComposition, zero WebView2).
 
-**OneInput** 是一款驻留在 Windows 10 / 11 任务栏之上的原生万能输入框，纯 CPU 渲染（无 WebView2、无浏览器运行时，空闲修剪工作集内存），集**毫秒级本地文件检索（兼容 Arke `ARKEIDX8/9` + `ARKEDLT3` 增量）**、**二维码生成与剪贴板/拖拽识别**、**网络工具（Ping / SSH / RDP / 端口探测）**、**免 Key 并发翻译**与**网页快捷搜索**于一体。
+**OneInput** 是一款驻留在 Windows 10 / 11任务栏之上的原生万能输入框，纯 CPU 渲染（无 WebView2、无浏览器运行时，空闲修剪工作集内存），集**毫秒级本地文件检索（兼容 Arke `ARKEIDX8/9` + `ARKEDLT3` 增量）**、**二维码生成与剪贴板/拖拽识别**、**网络工具（Ping / SSH / RDP / 端口探测）**、**免 Key 并发翻译**与**网页快捷搜索**于一体。
 
 - GitHub 仓库：<https://github.com/dhjz/oneinput>
 - Releases 下载：<https://github.com/dhjz/oneinput/releases>
