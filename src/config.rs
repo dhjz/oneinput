@@ -124,6 +124,9 @@ pub struct AppConfig {
     /// 自定义输入框边框颜色（如 `#C6CAD3`，留空则跟随主题默认色）
     #[serde(default)]
     pub bar_border_color: String,
+    /// 工具快速切换字符（单字符 + 空格切换），键为模式名（如 auto / file / web / qr / base64）
+    #[serde(default = "default_mode_shortcuts")]
+    pub mode_shortcuts: std::collections::HashMap<String, String>,
 }
 
 fn default_theme_mode() -> ThemeMode {
@@ -132,6 +135,16 @@ fn default_theme_mode() -> ThemeMode {
 
 fn default_bar_opacity() -> f32 {
     0.50
+}
+
+fn default_mode_shortcuts() -> std::collections::HashMap<String, String> {
+    let mut m = std::collections::HashMap::new();
+    m.insert("auto".to_string(), "0".to_string());
+    m.insert("file".to_string(), "1".to_string());
+    m.insert("web".to_string(), "2".to_string());
+    m.insert("qr".to_string(), "3".to_string());
+    m.insert("base64".to_string(), "4".to_string());
+    m
 }
 
 fn default_hotkey_text() -> String {
@@ -219,6 +232,7 @@ impl Default for AppConfig {
             expand_on_focus: false,
             bar_opacity: default_bar_opacity(),
             bar_border_color: String::new(),
+            mode_shortcuts: default_mode_shortcuts(),
         }
     }
 }

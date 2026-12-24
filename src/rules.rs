@@ -124,6 +124,24 @@ pub struct ModeOption {
 }
 
 impl InputMode {
+    pub fn shortcut_key(&self) -> String {
+        match self {
+            InputMode::Auto => "auto".to_string(),
+            InputMode::File => "file".to_string(),
+            InputMode::Ping => "ping".to_string(),
+            InputMode::Ssh => "ssh".to_string(),
+            InputMode::Rdp => "rdp".to_string(),
+            InputMode::Tcp => "tcp".to_string(),
+            InputMode::Calc => "calc".to_string(),
+            InputMode::Hash => "hash".to_string(),
+            InputMode::Base64 => "base64".to_string(),
+            InputMode::Qr => "qr".to_string(),
+            InputMode::Translate => "translate".to_string(),
+            InputMode::Web => "web".to_string(),
+            InputMode::Rule(i) => format!("rule:{i}"),
+        }
+    }
+
     pub fn short_label<'a>(&'a self, rules: &'a [CompiledRule]) -> &'a str {
         match self {
             InputMode::Auto => "自动",
@@ -287,7 +305,21 @@ impl RuleEngine {
         &self.rules
     }
 
-    /// 供左侧 Select 框与 Tab 模式菜单使用的选项列表。
+    pub fn apply_mode_shortcuts(
+    opts: &mut [ModeOption],
+    shortcuts: &std::collections::HashMap<String, String>,
+) {
+    for opt in opts {
+        let key = opt.mode.shortcut_key();
+        if let Some(raw) = shortcuts.get(&key) {
+            if let Some(ch) = raw.trim().chars().next() {
+                opt.title = format!("{ch}:{}", opt.title);
+            }
+        }
+    }
+}
+
+/// 供左侧 Select 框与 Tab 模式菜单使用的选项列表。
     pub fn mode_options(&self) -> Vec<ModeOption> {
         let mut opts = vec![
             ModeOption {

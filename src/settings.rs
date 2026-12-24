@@ -26,31 +26,56 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-static SETTINGS_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+fn settings_pids() -> &'static std::sync::Mutex<Vec<u32>> {
+    static PIDS: std::sync::OnceLock<std::sync::Mutex<Vec<u32>>> = std::sync::OnceLock::new();
+    PIDS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
 
-/// 由主进程调用：启动独立 `--settings` 子进程。
+/// 由主进程调用：若已有设置窗口则激活前置，否则启动独立 `--settings` 子进程。
 pub fn open_settings_window(_cfg: AppConfig, _notify_hwnd: isize) {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, ShowWindow};
+        let existing = FindWindowW(std::ptr::null(), wide("OneInput 设置").as_ptr());
+        if !existing.is_null() {
+            ShowWindow(existing, SW_RESTORE);
+            SetForegroundWindow(existing);
+            return;
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Ok(child) = std::process::Command::new(exe).arg("--settings").spawn() {
-            SETTINGS_PID.store(child.id(), std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut list) = settings_pids().lock() {
+                list.push(child.id());
+            }
         }
     }
 }
 
-/// 主进程退出时调用：一并结束 `--settings` 子进程，避免设置窗口孤立残留。
+/// 主进程退出时调用：一并结束所有 `--settings` 子进程，避免设置窗口孤立残留。
 pub fn close_settings_window() {
-    let pid = SETTINGS_PID.swap(0, std::sync::atomic::Ordering::Relaxed);
-    if pid == 0 {
-        return;
-    }
+    let pids: Vec<u32> = settings_pids()
+        .lock()
+        .map(|mut list| std::mem::take(&mut *list))
+        .unwrap_or_default();
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if !handle.is_null() {
-            TerminateProcess(handle, 0);
-            CloseHandle(handle);
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE;
+        for pid in pids {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !handle.is_null() {
+                TerminateProcess(handle, 0);
+                CloseHandle(handle);
+            }
+        }
+        // 兜底：若存在上一次运行遗留的「OneInput 设置」窗口，也发送 WM_CLOSE 关闭
+        let leftover = FindWindowW(std::ptr::null(), wide("OneInput 设置").as_ptr());
+        if !leftover.is_null() {
+            PostMessageW(leftover, WM_CLOSE, 0, 0);
         }
     }
 }
@@ -279,12 +304,10 @@ struct SettingsApp {
     cfg: AppConfig,
     all_drives: Vec<String>,
     selected_drives: Vec<String>,
-    width_text: String,
-    height_text: String,
-    offset_text: String,
-    offset_y_text: String,
+    last_preview_at: Option<std::time::Instant>,
     opacity_text: String,
     border_color_text: String,
+    shortcut_inputs: Vec<(String, String, String)>,
     max_entries_text: String,
     max_results_text: String,
     exclude_dirs_text: String,
@@ -301,12 +324,29 @@ impl SettingsApp {
             cfg.search_roots.clone()
         };
         Self {
-            width_text: format!("{}", cfg.width),
-            height_text: format!("{}", cfg.height),
-            offset_text: format!("{}", cfg.offset_x),
-            offset_y_text: format!("{}", cfg.offset_y),
+            last_preview_at: None,
             opacity_text: format!("{:.2}", cfg.bar_opacity),
             border_color_text: cfg.bar_border_color.clone(),
+            shortcut_inputs: [
+                ("auto", "自动识别"),
+                ("file", "文件搜索"),
+                ("web", "网页搜索"),
+                ("qr", "二维码"),
+                ("base64", "Base64"),
+                ("ping", "Ping"),
+                ("ssh", "SSH"),
+                ("rdp", "RDP"),
+                ("tcp", "TCP"),
+                ("calc", "计算器"),
+                ("hash", "哈希"),
+                ("translate", "翻译"),
+            ]
+            .into_iter()
+            .map(|(k, label)| {
+                let val = cfg.mode_shortcuts.get(k).cloned().unwrap_or_default();
+                (k.to_string(), label.to_string(), val)
+            })
+            .collect(),
             max_entries_text: format!("{}", cfg.max_index_entries),
             max_results_text: format!("{}", cfg.max_file_results),
             exclude_dirs_text: cfg.exclude_dirs.join("\n"),
@@ -318,19 +358,32 @@ impl SettingsApp {
         }
     }
 
+    fn preview_geometry_now(&mut self) {
+        let now = std::time::Instant::now();
+        if let Some(prev) = self.last_preview_at {
+            if now.duration_since(prev).as_millis() < 35 {
+                return;
+            }
+        }
+        self.last_preview_at = Some(now);
+        self.cfg.width = self.cfg.width.round().clamp(160.0, 800.0);
+        self.cfg.height = self.cfg.height.round().clamp(24.0, 48.0);
+        self.cfg.offset_x = self.cfg.offset_x.round().clamp(-400.0, 1200.0);
+        self.cfg.offset_y = self.cfg.offset_y.round().clamp(-100.0, 100.0);
+        self.cfg.save();
+        let hwnd = find_bar_hwnd();
+        if !hwnd.is_null() {
+            unsafe {
+                PostMessageW(hwnd, WM_CONFIG_RELOAD, 0, 0);
+            }
+        }
+    }
+
     fn save_and_notify(&mut self) {
-        if let Ok(v) = self.width_text.trim().parse::<f32>() {
-            self.cfg.width = v.clamp(160.0, 800.0);
-        }
-        if let Ok(v) = self.height_text.trim().parse::<f32>() {
-            self.cfg.height = v.clamp(24.0, 48.0);
-        }
-        if let Ok(v) = self.offset_text.trim().parse::<f32>() {
-            self.cfg.offset_x = v.clamp(-400.0, 1200.0);
-        }
-        if let Ok(v) = self.offset_y_text.trim().parse::<f32>() {
-            self.cfg.offset_y = v.clamp(-100.0, 100.0);
-        }
+        self.cfg.width = self.cfg.width.round().clamp(160.0, 800.0);
+        self.cfg.height = self.cfg.height.round().clamp(24.0, 48.0);
+        self.cfg.offset_x = self.cfg.offset_x.round().clamp(-400.0, 1200.0);
+        self.cfg.offset_y = self.cfg.offset_y.round().clamp(-100.0, 100.0);
         if let Ok(v) = self.opacity_text.trim().parse::<f32>() {
             let norm = if v > 1.0 && v <= 100.0 { v / 100.0 } else { v };
             self.cfg.bar_opacity = norm.clamp(0.0, 1.0);
@@ -345,6 +398,17 @@ impl SettingsApp {
             self.cfg.bar_border_color = norm.clone();
             self.border_color_text = norm;
         }
+        let mut new_shortcuts = std::collections::HashMap::new();
+        for (k, _label, val) in &mut self.shortcut_inputs {
+            if let Some(ch) = val.trim().chars().next() {
+                let s = ch.to_lowercase().to_string();
+                *val = s.clone();
+                new_shortcuts.insert(k.clone(), s);
+            } else {
+                val.clear();
+            }
+        }
+        self.cfg.mode_shortcuts = new_shortcuts;
         if let Ok(v) = self.max_entries_text.trim().parse::<usize>() {
             self.cfg.max_index_entries = v;
         }
@@ -468,19 +532,46 @@ impl App for SettingsApp {
 
                         ui.row().w_fill().h(1).bg(pal.divider);
 
-                        row_item(ui, pal, "输入框尺寸", "宽 / 高 / X / Y 偏移 (px)", |ui| {
-                            ui.row().w(62.0).children(|ui| {
-                                ui.text_input(&mut self.width_text).placeholder("280");
+                        ui.column().w_fill().gap(8.0).children(|ui| {
+                            ui.row().w_fill().items_center().justify_between().children(|ui| {
+                                ui.text("输入框尺寸与位置")
+                                    .text_size(13)
+                                    .text_color(pal.text_primary);
+                                ui.text("拖动滑块实时预览")
+                                    .text_size(11.5)
+                                    .text_color(pal.text_muted);
                             });
-                            ui.row().w(52.0).children(|ui| {
-                                ui.text_input(&mut self.height_text).placeholder("32");
-                            });
-                            ui.row().w(52.0).children(|ui| {
-                                ui.text_input(&mut self.offset_text).placeholder("0");
-                            });
-                            ui.row().w(52.0).children(|ui| {
-                                ui.text_input(&mut self.offset_y_text).placeholder("0");
-                            });
+
+                            let mut changed = false;
+                            let specs: [(&str, f32, f32, &mut f32); 4] = [
+                                ("宽度", 160.0, 800.0, &mut self.cfg.width),
+                                ("高度", 24.0, 48.0, &mut self.cfg.height),
+                                ("X 偏移", -400.0, 1200.0, &mut self.cfg.offset_x),
+                                ("Y 偏移", -100.0, 100.0, &mut self.cfg.offset_y),
+                            ];
+                            for (label, min, max, val) in specs {
+                                ui.row().w_fill().items_center().gap(10.0).children(|ui| {
+                                    ui.row().w(48.0).children(|ui| {
+                                        ui.text(label)
+                                            .text_size(12.0)
+                                            .text_color(pal.text_muted);
+                                    });
+                                    ui.row().w_fill().children(|ui| {
+                                        if ui.slider(val, min..=max).step(1.0).changed() {
+                                            *val = val.round();
+                                            changed = true;
+                                        }
+                                    });
+                                    ui.row().w(56.0).justify_end().children(|ui| {
+                                        ui.text(format!("{} px", val.round() as i32))
+                                            .text_size(12.0)
+                                            .text_color(pal.text_primary);
+                                    });
+                                });
+                            }
+                            if changed {
+                                self.preview_geometry_now();
+                            }
                         });
 
                         ui.row().w_fill().h(1).bg(pal.divider);
@@ -584,6 +675,34 @@ impl App for SettingsApp {
                         row_item(ui, pal, "聚焦时自动展开", "空输入框聚焦时展开模式选项", |ui| {
                             ui.switch(&mut self.cfg.expand_on_focus, "");
                         });
+                    });
+
+                    // 1.5 工具快速切换字符（单字符 + 空格）
+                    section_card(ui, pal, "工具快捷字符（输入单字符 + 空格直接切换）", |ui| {
+                        let len = self.shortcut_inputs.len();
+                        let mut i = 0;
+                        while i < len {
+                            ui.row().w_fill().gap(16.0).children(|ui| {
+                                for j in 0..2 {
+                                    let idx = i + j;
+                                    if idx < len {
+                                        let label = self.shortcut_inputs[idx].1.clone();
+                                        ui.row().w_fill().items_center().justify_between().children(|ui| {
+                                            ui.text(label)
+                                                .text_size(12.5)
+                                                .text_color(pal.text_primary);
+                                            ui.row().w(46.0).children(|ui| {
+                                                ui.text_input(&mut self.shortcut_inputs[idx].2)
+                                                    .placeholder("无");
+                                            });
+                                        });
+                                    } else {
+                                        ui.row().w_fill();
+                                    }
+                                }
+                            });
+                            i += 2;
+                        }
                     });
 
                     // 2. 文件索引

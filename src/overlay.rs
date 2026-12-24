@@ -891,6 +891,7 @@ impl AppState {
                 self.last_bar_rect = r;
             }
             self.mode_options = self.rules.mode_options();
+            RuleEngine::apply_mode_shortcuts(&mut self.mode_options, &self.cfg.mode_shortcuts);
             self.selected = self
                 .mode_options
                 .iter()
@@ -1042,7 +1043,7 @@ impl AppState {
         let show_footer = self.should_show_file_toolbar();
         let show_toolbar = self.should_show_file_toolbar();
         let lw = self.current_drop_width();
-        let lh = DropdownFrameApp::desired_height(
+        let lh = DropdownFrameApp::desired_height_with_hover(
             lw,
             &self.items,
             self.scroll_offset,
@@ -1052,6 +1053,7 @@ impl AppState {
             self.file_size_filter,
             self.file_time_filter,
             self.cfg.file_sort,
+            if self.mode_menu_open || self.context_menu_open { None } else { self.drop_hovered },
         );
         let pw = (lw * self.dpi_scale).round() as i32;
         let ph = (lh * self.dpi_scale).round() as i32;
@@ -1230,7 +1232,7 @@ impl AppState {
         let show_footer = self.should_show_file_toolbar();
         let show_toolbar = self.should_show_file_toolbar();
         let lw = self.current_drop_width();
-        let lh = DropdownFrameApp::desired_height(
+        let lh = DropdownFrameApp::desired_height_with_hover(
             lw,
             &self.items,
             self.scroll_offset,
@@ -1240,6 +1242,7 @@ impl AppState {
             self.file_size_filter,
             self.file_time_filter,
             self.cfg.file_sort,
+            if self.mode_menu_open || self.context_menu_open { None } else { self.drop_hovered },
         );
         let pw = (lw * self.dpi_scale).round() as u32;
         let ph = (lh * self.dpi_scale).round() as u32;
@@ -1401,6 +1404,7 @@ impl AppState {
                 self.context_menu_open = false;
                 self.rules = RuleEngine::load();
                 self.mode_options = self.rules.mode_options();
+            RuleEngine::apply_mode_shortcuts(&mut self.mode_options, &self.cfg.mode_shortcuts);
                 self.set_toast("规则已重载".to_string());
                 self.hide_focus();
             }
@@ -1467,6 +1471,7 @@ impl AppState {
             MENU_RELOAD_RULES => {
                 self.rules = RuleEngine::load();
                 self.mode_options = self.rules.mode_options();
+            RuleEngine::apply_mode_shortcuts(&mut self.mode_options, &self.cfg.mode_shortcuts);
                 self.refresh_results();
                 self.set_toast("规则已重载".to_string());
             }
@@ -1807,6 +1812,40 @@ unsafe extern "system" fn bar_wnd_proc(
                 if let Some(c) = ch {
                     if c == '\r' || c == '\n' || c == '\t' || c == '\x1b' || c == '\x08' {
                         return;
+                    }
+                    if c == ' '
+                        && !st.mode_menu_open
+                        && !st.context_menu_open
+                        && st.anchor == st.cursor
+                        && st.query.chars().count() == 1
+                    {
+                        let ch_lower = st.query.chars().next().unwrap().to_lowercase().to_string();
+                        if let Some(target_mode) = st
+                            .mode_options
+                            .iter()
+                            .find(|opt| {
+                                st.cfg
+                                    .mode_shortcuts
+                                    .get(&opt.mode.shortcut_key())
+                                    .and_then(|s| s.trim().chars().next())
+                                    .map(|sc| sc.to_lowercase().to_string() == ch_lower)
+                                    .unwrap_or(false)
+                            })
+                            .map(|opt| opt.mode.clone())
+                        {
+                            st.mode = target_mode;
+                            st.query.clear();
+                            st.anchor = 0;
+                            st.cursor = 0;
+                            st.selected = 0;
+                            st.scroll_offset = 0;
+                            st.drop_visible = false;
+                            st.cancel_search();
+                            st.caret_on = true;
+                            unsafe { ShowWindow(st.drop_hwnd, SW_HIDE) };
+                            st.render_bar();
+                            return;
+                        }
                     }
                     if !c.is_control() {
                         st.context_menu_open = false;
@@ -2465,10 +2504,18 @@ unsafe extern "system" fn drop_wnd_proc(
         WM_MOUSELEAVE => {
             with_state(|st| {
                 if st.drop_hovered.is_some() || st.toolbar_hover.is_some() || st.action_hover.is_some() {
+                    let had_qr = st
+                        .drop_hovered
+                        .and_then(|i| st.items.get(i))
+                        .is_some_and(crate::ui::is_qr_result_item);
                     st.drop_hovered = None;
                     st.toolbar_hover = None;
                     st.action_hover = None;
-                    st.render_dropdown();
+                    if had_qr {
+                        st.reposition_dropdown();
+                    } else {
+                        st.render_dropdown();
+                    }
                 }
             });
             0
@@ -2548,7 +2595,16 @@ unsafe extern "system" fn drop_wnd_proc(
                     st.action_hover = ahit;
                     dirty = true;
                 }
+                let mut qr_height_changed = false;
                 if rhit != st.drop_hovered {
+                    let old_qr = st
+                        .drop_hovered
+                        .and_then(|i| st.items.get(i))
+                        .is_some_and(crate::ui::is_qr_result_item);
+                    let new_qr = rhit
+                        .and_then(|i| st.items.get(i))
+                        .is_some_and(crate::ui::is_qr_result_item);
+                    qr_height_changed = old_qr || new_qr;
                     st.drop_hovered = rhit;
                     if let Some(idx) = rhit {
                         st.selected = idx;
@@ -2556,7 +2612,11 @@ unsafe extern "system" fn drop_wnd_proc(
                     dirty = true;
                 }
                 if dirty {
-                    st.render_dropdown();
+                    if qr_height_changed {
+                        st.reposition_dropdown();
+                    } else {
+                        st.render_dropdown();
+                    }
                 }
             });
             0
@@ -2952,7 +3012,8 @@ pub fn run(cfg: AppConfig) {
 
         let index = FileIndex::new();
         let rules = RuleEngine::load();
-        let mode_options = rules.mode_options();
+        let mut mode_options = rules.mode_options();
+        RuleEngine::apply_mode_shortcuts(&mut mode_options, &cfg.mode_shortcuts);
 
         let state = AppState {
             cfg,

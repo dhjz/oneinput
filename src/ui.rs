@@ -523,6 +523,33 @@ impl DropdownLayout {
         time_filter: FileTimeFilter,
         sort_mode: FileSortMode,
     ) -> Self {
+        Self::compute_with_hover(
+            width,
+            items,
+            scroll_offset,
+            show_toolbar,
+            show_footer,
+            active_menu,
+            size_filter,
+            time_filter,
+            sort_mode,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_with_hover(
+        width: f32,
+        items: &[ResultItem],
+        scroll_offset: usize,
+        show_toolbar: bool,
+        show_footer: bool,
+        active_menu: ActiveToolbarMenu,
+        size_filter: FileSizeFilter,
+        time_filter: FileTimeFilter,
+        sort_mode: FileSortMode,
+        hovered: Option<usize>,
+    ) -> Self {
         let row_x = DROP_PAD + 2.0;
         let row_w = (width - DROP_PAD * 2.0 - 4.0).max(60.0);
         let toolbar_y = DROP_PAD + 1.0;
@@ -619,7 +646,13 @@ impl DropdownLayout {
             let mut shown = 0usize;
             for (idx, item) in items.iter().enumerate().skip(scroll_offset) {
                 let is_file_card = item.file_meta.is_some();
-                let rh = if is_file_card { DROP_FILE_ROW_H } else { DROP_ROW_H };
+                let rh = if is_file_card {
+                    DROP_FILE_ROW_H
+                } else if hovered == Some(idx) && is_qr_result_item(item) {
+                    qr_expanded_row_height(&item.title).unwrap_or(DROP_ROW_H)
+                } else {
+                    DROP_ROW_H
+                };
                 if shown > 0 && (y - list_top + rh > DROP_MAX_LIST_H || shown >= DROP_MAX_ROWS) {
                     break;
                 }
@@ -669,7 +702,8 @@ impl DropdownLayout {
     }
 
     pub fn qr_action_buttons(row_r: Rect, has_open: bool) -> Vec<(FileRowAction, Rect)> {
-        let by = row_r.y + (row_r.h - ACTION_BTN_SIZE) * 0.5;
+        let header_h = row_r.h.min(DROP_ROW_H);
+        let by = row_r.y + (header_h - ACTION_BTN_SIZE) * 0.5;
         let right = row_r.x + row_r.w - 8.0;
         if has_open {
             let open_r = Rect::new(right - ACTION_BTN_SIZE, by, ACTION_BTN_SIZE, ACTION_BTN_SIZE);
@@ -710,9 +744,61 @@ impl DropdownLayout {
     }
 }
 
-fn is_qr_result_item(item: &ResultItem) -> bool {
+pub fn is_qr_result_item(item: &ResultItem) -> bool {
     matches!(item.action, ActionKind::Copy { ref text } if !text.is_empty())
         && matches!(item.badge.as_str(), "QR" | "URL")
+}
+
+/// 按视觉宽度估算（ASCII=1, CJK=2）将长二维码文本换行，最多 `max_lines` 行。
+fn wrap_qr_lines(s: &str, max_units: usize, max_lines: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut units = 0usize;
+    let mut truncated = false;
+    for ch in s.chars() {
+        if ch == '\r' || ch == '\n' {
+            if !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+                units = 0;
+                if lines.len() >= max_lines {
+                    truncated = true;
+                    break;
+                }
+            }
+            continue;
+        }
+        let w = if ch.is_ascii() { 1 } else { 2 };
+        if units + w > max_units && !cur.is_empty() {
+            lines.push(std::mem::take(&mut cur));
+            units = 0;
+            if lines.len() >= max_lines {
+                truncated = true;
+                break;
+            }
+        }
+        cur.push(ch);
+        units += w;
+    }
+    if !truncated && !cur.is_empty() {
+        lines.push(cur);
+    } else if truncated {
+        if let Some(last) = lines.last_mut() {
+            last.push('…');
+        }
+    }
+    lines
+}
+
+fn qr_expanded_row_height(title: &str) -> Option<f32> {
+    let units: usize = title.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+    if units <= 30 {
+        return None;
+    }
+    let lines = wrap_qr_lines(title, 48, 10);
+    if lines.len() <= 1 && units <= 34 {
+        return None;
+    }
+    Some(DROP_ROW_H + (lines.len() as f32) * 16.5 + 8.0)
 }
 
 fn rect_contains(r: Rect, x: f32, y: f32) -> bool {
@@ -744,8 +830,8 @@ pub struct DropdownFrameApp {
 
 impl DropdownFrameApp {
     pub fn layout(&self) -> DropdownLayout {
-        let show_footer = !(self.mode_menu || self.context_menu);
-        DropdownLayout::compute(
+        let show_footer = self.show_toolbar && !(self.mode_menu || self.context_menu);
+        DropdownLayout::compute_with_hover(
             self.width,
             &self.items,
             self.scroll_offset,
@@ -755,7 +841,36 @@ impl DropdownFrameApp {
             self.size_filter,
             self.time_filter,
             self.sort_mode,
+            if self.mode_menu || self.context_menu { None } else { self.hovered },
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn desired_height_with_hover(
+        width: f32,
+        items: &[ResultItem],
+        scroll_offset: usize,
+        show_toolbar: bool,
+        show_footer: bool,
+        active_menu: ActiveToolbarMenu,
+        size_filter: FileSizeFilter,
+        time_filter: FileTimeFilter,
+        sort_mode: FileSortMode,
+        hovered: Option<usize>,
+    ) -> f32 {
+        DropdownLayout::compute_with_hover(
+            width,
+            items,
+            scroll_offset,
+            show_toolbar,
+            show_footer,
+            active_menu,
+            size_filter,
+            time_filter,
+            sort_mode,
+            hovered,
+        )
+        .total_h
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1197,8 +1312,12 @@ impl App for DropdownFrameApp {
                             let shown_dir = truncate_middle_fit(p, sub_f, &item.subtitle, max_pw);
                             p.text(sub_f, (tx, row_r.y + 28.0), &shown_dir, pal.text_muted);
                         } else {
-                            // 紧凑单行（规则 / 工具 / 模式菜单 / 上下文菜单）
+                            // 紧凑单行（规则 / 工具 / 模式菜单 / 上下文菜单）；长二维码结果在 hover 时自动展开多行
                             let title_f = Font::ui(12.5);
+                            let is_qr_expanded = !is_menu
+                                && is_qr_result_item(item)
+                                && row_r.h > DROP_ROW_H + 2.0;
+                            let header_h = row_r.h.min(DROP_ROW_H);
                             let tx = if context_menu {
                                 row_r.x + 12.0
                             } else {
@@ -1214,7 +1333,7 @@ impl App for DropdownFrameApp {
                                     pal.accent
                                 };
                                 let bw = (p.measure(bf, &item.badge) + 10.0).max(40.0);
-                                let br = Rect::new(row_r.x + 8.0, row_r.y + 4.0, bw, row_r.h - 8.0);
+                                let br = Rect::new(row_r.x + 8.0, row_r.y + 4.0, bw, header_h - 8.0);
                                 p.rounded(br, 5.0, badge_bg);
                                 let btw = p.measure(bf, &item.badge);
                                 p.text(
@@ -1258,6 +1377,23 @@ impl App for DropdownFrameApp {
                                 0.0
                             };
 
+                            if is_qr_expanded {
+                                let tip_f = Font::ui(11.5);
+                                p.text(
+                                    tip_f,
+                                    (tx, row_r.y + (header_h - 13.0) * 0.5),
+                                    "点击复制完整内容",
+                                    pal.text_muted,
+                                );
+                                let lines = wrap_qr_lines(&item.title, 48, 10);
+                                let line_f = Font::ui(12.0);
+                                let mut ly = row_r.y + DROP_ROW_H + 1.0;
+                                for line in &lines {
+                                    let shown = truncate_fit(p, line_f, line, (row_r.w - 20.0).max(40.0));
+                                    p.text(line_f, (row_r.x + 10.0, ly), &shown, pal.text_primary);
+                                    ly += 16.5;
+                                }
+                            } else {
                             let sub_f = Font::ui(11.5);
                             let right_text = if is_qr {
                                 ""
@@ -1309,12 +1445,13 @@ impl App for DropdownFrameApp {
                                     pal.text_primary,
                                 );
                             }
+                            }
                         }
                     }
                 }
 
-                // 底栏（非菜单模式）
-                if !is_menu {
+                // 底栏（仅文件搜索/筛选模式显示，避免与二维码/工具结果重叠）
+                if show_toolbar {
                     let footer_y = lay_bg.footer_y;
                     p.rounded(
                         Rect::new(lay_bg.row_x + 4.0, footer_y, lay_bg.row_w - 8.0, 1.0),
