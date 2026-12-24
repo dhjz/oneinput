@@ -118,6 +118,9 @@ pub struct AppConfig {
     pub default_mode: DefaultMode,
     /// 空输入框聚焦时是否自动展开模式选项（默认 false）
     pub expand_on_focus: bool,
+    /// 是否隐藏系统托盘图标（默认 true，隐藏不显示）
+    #[serde(default = "default_hide_tray_icon")]
+    pub hide_tray_icon: bool,
     /// 输入框背景不透明度（0.0–1.0，边框最低保留 0.2，文字保持不透明）
     #[serde(default = "default_bar_opacity")]
     pub bar_opacity: f32,
@@ -150,6 +153,10 @@ fn default_mode_shortcuts() -> std::collections::HashMap<String, String> {
 
 fn default_hotkey_text() -> String {
     "Alt+Space".to_string()
+}
+
+fn default_hide_tray_icon() -> bool {
+    true
 }
 
 fn is_windows_11() -> bool {
@@ -231,6 +238,7 @@ impl Default for AppConfig {
             file_sort: FileSortMode::default(),
             default_mode: DefaultMode::default(),
             expand_on_focus: false,
+            hide_tray_icon: true,
             bar_opacity: default_bar_opacity(),
             bar_border_color: String::new(),
             mode_shortcuts: default_mode_shortcuts(),

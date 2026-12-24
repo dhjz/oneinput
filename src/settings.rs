@@ -689,6 +689,18 @@ impl App for SettingsApp {
 
                         ui.row().w_fill().h(1).bg(pal.divider);
 
+                        row_item(
+                            ui,
+                            pal,
+                            "隐藏托盘图标",
+                            "默认开启，隐藏系统托盘图标（右键输入框仍可打开菜单）",
+                            |ui| {
+                                ui.switch(&mut self.cfg.hide_tray_icon, "");
+                            },
+                        );
+
+                        ui.row().w_fill().h(1).bg(pal.divider);
+
                         row_item(ui, pal, "自动模式优先", "启动始终为「自动」，通用关键词优先", |ui| {
                             let is_web = self.cfg.default_mode == DefaultMode::Web;
                             for (m, label, active) in [

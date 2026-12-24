@@ -1704,10 +1704,12 @@ unsafe extern "system" fn bar_wnd_proc(
 ) -> LRESULT {
     let taskbar_created = TASKBAR_CREATED_MSG.load(std::sync::atomic::Ordering::Relaxed);
     if taskbar_created != 0 && msg == taskbar_created {
-        add_tray_icon(hwnd);
         STATE.with(|cell| {
             if let Ok(mut g) = cell.try_borrow_mut() {
                 if let Some(st) = g.as_mut() {
+                    if !st.cfg.hide_tray_icon {
+                        add_tray_icon(hwnd);
+                    }
                     st.last_bar_rect = unsafe { std::mem::zeroed() };
                     st.sync_position();
                 }
@@ -2489,9 +2491,17 @@ unsafe extern "system" fn bar_wnd_proc(
         crate::settings::WM_CONFIG_RELOAD => {
             with_state(|st| {
                 let old_arke = st.cfg.arke_data_dir.trim().to_string();
+                let old_hide_tray = st.cfg.hide_tray_icon;
                 st.cfg = AppConfig::load();
                 st.dark = st.resolve_dark();
                 apply_global_hotkey(st.bar_hwnd, st.cfg.hotkey_alt_space, &st.cfg.hotkey_text);
+                if old_hide_tray != st.cfg.hide_tray_icon {
+                    if st.cfg.hide_tray_icon {
+                        remove_tray_icon(st.bar_hwnd);
+                    } else {
+                        add_tray_icon(st.bar_hwnd);
+                    }
+                }
                 st.last_bar_rect = unsafe { std::mem::zeroed() };
                 st.sync_position();
                 st.render_bar();
@@ -3096,7 +3106,9 @@ pub fn run(cfg: AppConfig) {
 
         let taskbar_created_msg = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         TASKBAR_CREATED_MSG.store(taskbar_created_msg, std::sync::atomic::Ordering::Relaxed);
-        add_tray_icon(bar_hwnd);
+        if !cfg.hide_tray_icon {
+            add_tray_icon(bar_hwnd);
+        }
 
         let (probe_tx, probe_rx) = channel();
         let (tr_tx, tr_rx) = channel();
