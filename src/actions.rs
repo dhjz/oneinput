@@ -673,10 +673,10 @@ fn parse_ver_tuple(v: &str) -> (u32, u32, u32) {
 /// 检查 GitHub Releases 最新版本（dhjz/oneinput）。
 /// 返回 `Ok(Some((tag, html_url)))` 表示有新版本，`Ok(None)` 表示已是最新。
 pub fn check_latest_release() -> Result<Option<(String, String)>, String> {
-    let resp = ureq::get(GITHUB_API_LATEST)
+    let resp = crate::tools::http_agent(Duration::from_secs(8))
+        .get(GITHUB_API_LATEST)
         .set("User-Agent", &format!("OneInput/{}", env!("CARGO_PKG_VERSION")))
         .set("Accept", "application/vnd.github+json")
-        .timeout(Duration::from_secs(8))
         .call()
         .map_err(|e| format!("网络请求失败：{e}"))?;
     let json: serde_json::Value = resp

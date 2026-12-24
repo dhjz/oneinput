@@ -144,6 +144,7 @@ fn default_mode_shortcuts() -> std::collections::HashMap<String, String> {
     m.insert("web".to_string(), "2".to_string());
     m.insert("qr".to_string(), "3".to_string());
     m.insert("base64".to_string(), "4".to_string());
+    m.insert("translate".to_string(), "5".to_string());
     m
 }
 
@@ -308,6 +309,75 @@ pub fn config_path() -> PathBuf {
 
 pub fn rules_path() -> PathBuf {
     data_dir().join("rules.toml")
+}
+
+pub fn translate_config_path() -> PathBuf {
+    data_dir().join("translate.json")
+}
+
+fn default_translate_max_chars() -> usize {
+    300
+}
+
+/// 独立翻译 API 配置（`data\translate.json`），便于单独分发或替换。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslateConfig {
+    /// 单次翻译最大字数（字符数，0 表示不限制，默认 300）
+    #[serde(default = "default_translate_max_chars")]
+    pub max_chars: usize,
+    /// 火山翻译（Volcengine）Access Key ID
+    pub volc_access_key: String,
+    /// 火山翻译（Volcengine）Secret Access Key
+    pub volc_secret_key: String,
+    /// 百度翻译（Baidu）APP ID
+    pub baidu_app_id: String,
+    /// 百度翻译（Baidu）密钥（Secret Key）
+    pub baidu_secret_key: String,
+    /// 阿里云翻译（Aliyun）AccessKey ID
+    pub aliyun_access_key_id: String,
+    /// 阿里云翻译（Aliyun）AccessKey Secret
+    pub aliyun_access_key_secret: String,
+}
+
+impl Default for TranslateConfig {
+    fn default() -> Self {
+        Self {
+            max_chars: default_translate_max_chars(),
+            volc_access_key: String::new(),
+            volc_secret_key: String::new(),
+            baidu_app_id: String::new(),
+            baidu_secret_key: String::new(),
+            aliyun_access_key_id: String::new(),
+            aliyun_access_key_secret: String::new(),
+        }
+    }
+}
+
+impl TranslateConfig {
+    pub fn load() -> Self {
+        let path = translate_config_path();
+        if !path.exists() {
+            return Self::default();
+        }
+        match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
+                crate::log::warn(format!("解析 translate.json 失败，使用默认空配置: {e}"));
+                Self::default()
+            }),
+            Err(e) => {
+                crate::log::warn(format!("读取 translate.json 失败: {e}"));
+                Self::default()
+            }
+        }
+    }
+
+    pub fn save(&self) {
+        let path = translate_config_path();
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(path, text);
+        }
+    }
 }
 
 impl AppConfig {

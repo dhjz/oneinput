@@ -229,7 +229,7 @@ impl Sha256 {
         }
     }
 
-    fn finalize_hex(mut self) -> String {
+    fn finalize_bytes(mut self) -> [u8; 32] {
         let bits = self.count;
         let pad_len = if self.buf_len < 56 {
             56 - self.buf_len
@@ -253,11 +253,15 @@ impl Sha256 {
             self.compress(&block);
             rem = &rem[64..];
         }
-        let mut out = String::with_capacity(64);
-        for w in self.state {
-            out.push_str(&format!("{w:08x}"));
+        let mut out = [0u8; 32];
+        for (i, w) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
         }
         out
+    }
+
+    fn finalize_hex(self) -> String {
+        hex_lower(&self.finalize_bytes())
     }
 
     fn compress(&mut self, block: &[u8; 64]) {
@@ -409,7 +413,77 @@ pub fn parse_cidr(input: &str) -> Option<CidrInfo> {
     })
 }
 
-// ── 5. 多平台免 Key 并发翻译 ─────────────────────────────────────────────────
+// ── 5. 多平台并发翻译（免 Key + 火山 / 百度可选 API Key） ──────────────────
+
+#[derive(Debug, Clone, Default)]
+pub struct TranslateKeys {
+    pub volc_access_key: String,
+    pub volc_secret_key: String,
+    pub baidu_app_id: String,
+    pub baidu_secret_key: String,
+    pub aliyun_access_key_id: String,
+    pub aliyun_access_key_secret: String,
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k_pad = [0u8; 64];
+    if key.len() > 64 {
+        let mut h = Sha256::new();
+        h.update(key);
+        k_pad[..32].copy_from_slice(&h.finalize_bytes());
+    } else {
+        k_pad[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_pad[i];
+        opad[i] ^= k_pad[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize_bytes();
+
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_hash);
+    outer.finalize_bytes()
+}
+
+/// 将 Unix UTC 秒数格式化为 `(YYYYMMDDTHHMMSSZ, YYYYMMDD, YYYY-MM-DDTHH:MM:SSZ)`。
+fn format_utc_xdate(secs: u64) -> (String, String, String) {
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hour = sod / 3600;
+    let min = (sod % 3600) / 60;
+    let sec = sod % 60;
+
+    // Howard Hinnant civil_from_days
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+
+    let short = format!("{y:04}{m:02}{d:02}");
+    let compact = format!("{short}T{hour:02}{min:02}{sec:02}Z");
+    let iso = format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z");
+    (compact, short, iso)
+}
 
 #[derive(Debug, Clone)]
 pub struct TranslateHit {
@@ -433,7 +507,23 @@ fn url_encode_minimal(s: &str) -> String {
     out
 }
 
-pub fn translate_concurrent<F>(query: String, on_hit: F)
+/// 创建挂载了系统 Schannel (`native-tls`) 的 HTTPS `ureq::Agent`。
+/// 注：`ureq` 2.x 在仅启用 `native-tls` feature（未启用 `tls`/rustls）时，
+/// 默认不会自动装配 TLS 后端，必须显式调用 `.tls_connector(...)`。
+pub fn http_agent(timeout: Duration) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new().timeout(timeout);
+    match native_tls::TlsConnector::new() {
+        Ok(conn) => {
+            builder = builder.tls_connector(std::sync::Arc::new(conn));
+        }
+        Err(e) => {
+            crate::log::warn(format!("初始化 native-tls 失败: {e}"));
+        }
+    }
+    builder.build()
+}
+
+pub fn translate_concurrent<F>(query: String, keys: TranslateKeys, on_hit: F)
 where
     F: Fn(TranslateHit) + Send + Sync + 'static,
 {
@@ -455,9 +545,7 @@ where
             "https://translate.googleapis.com/translate_a/single?client=gtx&sl={sl}&tl={tl}&dt=t&q={enc}"
         );
         std::thread::spawn(move || {
-            let agent = ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(5))
-                .build();
+            let agent = http_agent(Duration::from_secs(5));
             if let Ok(resp) = agent.get(&url).call() {
                 if let Ok(json) = resp.into_json::<serde_json::Value>() {
                     if let Some(arr) = json.get(0).and_then(|v| v.as_array()) {
@@ -485,9 +573,7 @@ where
         let cb = cb.clone();
         let url = format!("https://api.mymemory.translated.net/get?q={enc}&langpair={mm_pair}");
         std::thread::spawn(move || {
-            let agent = ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(5))
-                .build();
+            let agent = http_agent(Duration::from_secs(5));
             if let Ok(resp) = agent.get(&url).call() {
                 if let Ok(json) = resp.into_json::<serde_json::Value>() {
                     if let Some(t) = json
@@ -514,9 +600,7 @@ where
             "https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4&q={enc}"
         );
         std::thread::spawn(move || {
-            let agent = ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(5))
-                .build();
+            let agent = http_agent(Duration::from_secs(5));
             if let Ok(resp) = agent.get(&url).call() {
                 if let Ok(json) = resp.into_json::<serde_json::Value>() {
                     let hit = json
@@ -547,6 +631,231 @@ where
                         }
                     }
                 }
+            }
+        });
+    }
+
+    // 4) 火山翻译（Volcengine TranslateText V4 签名，需配置 AK/SK）
+    let volc_ak = keys.volc_access_key.trim().to_string();
+    let volc_sk = keys.volc_secret_key.trim().to_string();
+    if !volc_ak.is_empty() && !volc_sk.is_empty() {
+        let q = q.clone();
+        let cb = cb.clone();
+        let (src, tgt) = if is_zh { ("zh", "en") } else { ("en", "zh") };
+        std::thread::spawn(move || {
+            let host = "translate.volcengineapi.com";
+            let service = "translate";
+            let region = "cn-north-1";
+            let query_str = "Action=TranslateText&Version=2020-06-01";
+            let url = format!("https://{host}/?{query_str}");
+            let body = serde_json::json!({
+                "SourceLanguage": src,
+                "TargetLanguage": tgt,
+                "TextList": [q],
+            })
+            .to_string();
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let (x_date, short_date, _) = format_utc_xdate(now_secs);
+            let payload_hash = sha256_bytes(body.as_bytes());
+            let canonical_headers = format!(
+                "host:{host}\nx-content-sha256:{payload_hash}\nx-date:{x_date}\n"
+            );
+            let signed_headers = "host;x-content-sha256;x-date";
+            let canonical_request = format!(
+                "POST\n/\n{query_str}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+            );
+            let credential_scope = format!("{short_date}/{region}/{service}/request");
+            let string_to_sign = format!(
+                "HMAC-SHA256\n{x_date}\n{credential_scope}\n{}",
+                sha256_bytes(canonical_request.as_bytes())
+            );
+            let k_date = hmac_sha256(volc_sk.as_bytes(), short_date.as_bytes());
+            let k_region = hmac_sha256(&k_date, region.as_bytes());
+            let k_service = hmac_sha256(&k_region, service.as_bytes());
+            let k_signing = hmac_sha256(&k_service, b"request");
+            let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+            let authorization = format!(
+                "HMAC-SHA256 Credential={volc_ak}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
+            );
+
+            let agent = http_agent(Duration::from_secs(5));
+            match agent
+                .post(&url)
+                .set("Host", host)
+                .set("Content-Type", "application/json; charset=UTF-8")
+                .set("X-Date", &x_date)
+                .set("X-Content-Sha256", &payload_hash)
+                .set("Authorization", &authorization)
+                .send_string(&body)
+            {
+                Ok(resp) => match resp.into_json::<serde_json::Value>() {
+                    Ok(json) => {
+                        let hit = json
+                            .get("TranslationList")
+                            .or_else(|| json.get("Result").and_then(|r| r.get("TranslationList")))
+                            .and_then(|l| l.get(0))
+                            .and_then(|item| item.get("Translation"))
+                            .and_then(|v| v.as_str());
+                        if let Some(text) = hit {
+                            if !text.trim().is_empty() {
+                                cb(TranslateHit {
+                                    provider: "火山".to_string(),
+                                    text: text.trim().to_string(),
+                                });
+                            }
+                        } else {
+                            crate::log::warn(format!("火山翻译返回异常 JSON: {json}"));
+                        }
+                    }
+                    Err(e) => crate::log::warn(format!("火山翻译解析 JSON 失败: {e}")),
+                },
+                Err(ureq::Error::Status(code, resp)) => {
+                    let msg = resp.into_string().unwrap_or_default();
+                    crate::log::warn(format!("火山翻译 HTTP {code}: {msg}"));
+                }
+                Err(e) => crate::log::warn(format!("火山翻译请求失败: {e}")),
+            }
+        });
+    }
+
+    // 5) 百度翻译（通用文本翻译 VIP API，需配置 APP ID / 密钥）
+    let baidu_id = keys.baidu_app_id.trim().to_string();
+    let baidu_key = keys.baidu_secret_key.trim().to_string();
+    if !baidu_id.is_empty() && !baidu_key.is_empty() {
+        let q_raw = q.clone();
+        let enc = enc.clone();
+        let cb = cb.clone();
+        let to = if is_zh { "en" } else { "zh" };
+        std::thread::spawn(move || {
+            let salt = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .to_string();
+            let sign_src = format!("{baidu_id}{q_raw}{salt}{baidu_key}");
+            let sign = md5_bytes(sign_src.as_bytes());
+            let form = format!(
+                "q={enc}&from=auto&to={to}&appid={}&salt={salt}&sign={sign}",
+                url_encode_minimal(&baidu_id)
+            );
+            let agent = http_agent(Duration::from_secs(5));
+            match agent
+                .post("https://fanyi-api.baidu.com/api/trans/vip/translate")
+                .set("Content-Type", "application/x-www-form-urlencoded")
+                .send_string(&form)
+            {
+                Ok(resp) => match resp.into_json::<serde_json::Value>() {
+                    Ok(json) => {
+                        if let Some(arr) = json.get("trans_result").and_then(|v| v.as_array()) {
+                            let text: String = arr
+                                .iter()
+                                .filter_map(|item| item.get("dst").and_then(|v| v.as_str()))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            if !text.trim().is_empty() {
+                                cb(TranslateHit {
+                                    provider: "百度".to_string(),
+                                    text: text.trim().to_string(),
+                                });
+                            }
+                        } else {
+                            crate::log::warn(format!("百度翻译返回异常 JSON: {json}"));
+                        }
+                    }
+                    Err(e) => crate::log::warn(format!("百度翻译解析 JSON 失败: {e}")),
+                },
+                Err(ureq::Error::Status(code, resp)) => {
+                    let msg = resp.into_string().unwrap_or_default();
+                    crate::log::warn(format!("百度翻译 HTTP {code}: {msg}"));
+                }
+                Err(e) => crate::log::warn(format!("百度翻译请求失败: {e}")),
+            }
+        });
+    }
+
+    // 6) 阿里云机器翻译（TranslateGeneral，ACS3-HMAC-SHA256 签名，需配置 AccessKey ID / Secret）
+    let ali_ak = keys.aliyun_access_key_id.trim().to_string();
+    let ali_sk = keys.aliyun_access_key_secret.trim().to_string();
+    if !ali_ak.is_empty() && !ali_sk.is_empty() {
+        let enc = enc.clone();
+        let cb = cb.clone();
+        let to = if is_zh { "en" } else { "zh" };
+        std::thread::spawn(move || {
+            let host = "mt.aliyuncs.com";
+            let action = "TranslateGeneral";
+            let version = "2018-10-12";
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            let (_, _, x_acs_date) = format_utc_xdate(now.as_secs());
+            let nonce = format!("{}-{}", now.as_nanos(), std::process::id());
+            let body = format!(
+                "FormatType=text&Scene=general&SourceLanguage=auto&SourceText={enc}&TargetLanguage={to}"
+            );
+            let content_sha256 = sha256_bytes(body.as_bytes());
+            let canonical_headers = format!(
+                "host:{host}\nx-acs-action:{action}\nx-acs-content-sha256:{content_sha256}\nx-acs-date:{x_acs_date}\nx-acs-signature-nonce:{nonce}\nx-acs-version:{version}\n"
+            );
+            let signed_headers =
+                "host;x-acs-action;x-acs-content-sha256;x-acs-date;x-acs-signature-nonce;x-acs-version";
+            let canonical_request = format!(
+                "POST\n/\n\n{canonical_headers}\n{signed_headers}\n{content_sha256}"
+            );
+            let string_to_sign = format!(
+                "ACS3-HMAC-SHA256\n{}",
+                sha256_bytes(canonical_request.as_bytes())
+            );
+            let signature = hex_lower(&hmac_sha256(ali_sk.as_bytes(), string_to_sign.as_bytes()));
+            let authorization = format!(
+                "ACS3-HMAC-SHA256 Credential={ali_ak},SignedHeaders={signed_headers},Signature={signature}"
+            );
+
+            let agent = http_agent(Duration::from_secs(5));
+            match agent
+                .post(&format!("https://{host}/"))
+                .set("Host", host)
+                .set("Content-Type", "application/x-www-form-urlencoded")
+                .set("x-acs-action", action)
+                .set("x-acs-version", version)
+                .set("x-acs-date", &x_acs_date)
+                .set("x-acs-signature-nonce", &nonce)
+                .set("x-acs-content-sha256", &content_sha256)
+                .set("Authorization", &authorization)
+                .send_string(&body)
+            {
+                Ok(resp) => match resp.into_json::<serde_json::Value>() {
+                    Ok(json) => {
+                        let hit = json
+                            .get("Data")
+                            .and_then(|d| d.get("Translated"))
+                            .and_then(|v| v.as_str())
+                            .or_else(|| {
+                                json.get("TranslateGeneralResponse")
+                                    .and_then(|r| r.get("Data"))
+                                    .and_then(|d| d.get("Translated"))
+                                    .and_then(|v| v.as_str())
+                            });
+                        if let Some(text) = hit {
+                            if !text.trim().is_empty() {
+                                cb(TranslateHit {
+                                    provider: "阿里".to_string(),
+                                    text: text.trim().to_string(),
+                                });
+                            }
+                        } else {
+                            crate::log::warn(format!("阿里云翻译返回异常 JSON: {json}"));
+                        }
+                    }
+                    Err(e) => crate::log::warn(format!("阿里云翻译解析 JSON 失败: {e}")),
+                },
+                Err(ureq::Error::Status(code, resp)) => {
+                    let msg = resp.into_string().unwrap_or_default();
+                    crate::log::warn(format!("阿里云翻译 HTTP {code}: {msg}"));
+                }
+                Err(e) => crate::log::warn(format!("阿里云翻译请求失败: {e}")),
             }
         });
     }
@@ -1152,4 +1461,61 @@ pub fn decode_qr_file(_path: &std::path::Path) -> Result<Vec<String>, String> {
 #[cfg(not(windows))]
 pub fn decode_qr_encoded_bytes(_bytes: &[u8]) -> Result<Vec<String>, String> {
     Err("仅支持 Windows".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hmac_sha256_rfc4231() {
+        // Test Case 2 from RFC 4231
+        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            hex_lower(&mac),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    #[test]
+    fn test_format_utc_xdate() {
+        // 2026-12-24 00:00:00 UTC = 1798070400
+        let (compact, short, iso) = format_utc_xdate(1_798_070_400);
+        assert_eq!(short, "20261224");
+        assert_eq!(compact, "20261224T000000Z");
+        assert_eq!(iso, "2026-12-24T00:00:00Z");
+    }
+
+    #[test]
+    #[ignore]
+    fn test_live_translate_keys_from_dist() {
+        let raw = std::fs::read_to_string(r"D:\rust\workspace\OneInput\dist\data\translate.json")
+            .expect("read dist/data/translate.json");
+        let cfg: crate::config::TranslateConfig =
+            serde_json::from_str(&raw).expect("parse translate.json");
+        let keys = TranslateKeys {
+            volc_access_key: cfg.volc_access_key,
+            volc_secret_key: cfg.volc_secret_key,
+            baidu_app_id: cfg.baidu_app_id,
+            baidu_secret_key: cfg.baidu_secret_key,
+            aliyun_access_key_id: cfg.aliyun_access_key_id,
+            aliyun_access_key_secret: cfg.aliyun_access_key_secret,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        translate_concurrent("hello".to_string(), keys, move |hit| {
+            let _ = tx.send(hit);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(7);
+        let mut got = Vec::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(h) = rx.recv_timeout(Duration::from_millis(200)) {
+                println!("HIT [{}]: {}", h.provider, h.text);
+                got.push(h.provider);
+            }
+        }
+        println!("ALL HITS: {got:?}");
+        assert!(got.iter().any(|p| p == "火山"), "missing 火山");
+        assert!(got.iter().any(|p| p == "百度"), "missing 百度");
+        assert!(got.iter().any(|p| p == "阿里"), "missing 阿里");
+    }
 }

@@ -14,7 +14,7 @@ use crate::actions::{
     GITHUB_REPO_URL, check_update_with_dialog, is_autostart_enabled, set_autostart_enabled,
     shell_open,
 };
-use crate::config::{AppConfig, DefaultMode, DockSide, ThemeMode, data_dir};
+use crate::config::{AppConfig, DefaultMode, DockSide, ThemeMode, TranslateConfig, data_dir};
 
 pub const WM_CONFIG_RELOAD: u32 = WM_USER + 15;
 pub const WM_REBUILD_INDEX_REQ: u32 = WM_USER + 16;
@@ -372,6 +372,8 @@ fn available_drives() -> Vec<String> {
 
 struct SettingsApp {
     cfg: AppConfig,
+    tr_cfg: TranslateConfig,
+    tr_max_chars_text: String,
     all_drives: Vec<String>,
     selected_drives: Vec<String>,
     last_preview_at: Option<std::time::Instant>,
@@ -388,6 +390,7 @@ struct SettingsApp {
 impl SettingsApp {
     fn new(cfg: AppConfig) -> Self {
         let all_drives = available_drives();
+        let tr_cfg = TranslateConfig::load();
         let selected_drives = if cfg.search_roots.is_empty() {
             all_drives.clone()
         } else {
@@ -424,7 +427,9 @@ impl SettingsApp {
             all_drives,
             selected_drives,
             cfg,
-            status: "保存至 data\\config.json（优先于 config.toml）".to_string(),
+            tr_max_chars_text: format!("{}", tr_cfg.max_chars),
+            tr_cfg,
+            status: "保存至 data\\config.json（翻译密钥保存至 data\\translate.json）".to_string(),
         }
     }
 
@@ -497,7 +502,12 @@ impl SettingsApp {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
+        if let Ok(v) = self.tr_max_chars_text.trim().parse::<usize>() {
+            self.tr_cfg.max_chars = v.min(5000);
+            self.tr_max_chars_text = format!("{}", self.tr_cfg.max_chars);
+        }
         self.cfg.save();
+        self.tr_cfg.save();
         let hwnd = find_bar_hwnd();
         if !hwnd.is_null() {
             unsafe {
@@ -909,6 +919,79 @@ impl App for SettingsApp {
                                 .text_color(pal.text_primary);
                             ui.text_input(&mut self.cfg.putty_path)
                                 .placeholder(r"例如 D:\Tools\PuTTY 或 D:\Tools\PuTTY\putty.exe");
+                        });
+                    });
+
+                    // 3.5 翻译 API（可选，独立保存至 data\translate.json）
+                    section_card(ui, pal, "翻译 API（data\\translate.json，留空仅使用免 Key 翻译）", |ui| {
+                        row_item(ui, pal, "单次翻译字数上限", "默认 300 字（0 表示不限制，范围 0–5000）", |ui| {
+                            ui.row().w(96.0).children(|ui| {
+                                ui.text_input(&mut self.tr_max_chars_text)
+                                    .placeholder("300");
+                            });
+                        });
+
+                        ui.row().w_fill().h(1).bg(pal.divider);
+
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.text("火山翻译（Volcengine）")
+                                .text_size(13)
+                                .text_color(pal.text_primary);
+                            ui.text("docs.volcengine.com/docs/machine-translation/text-translation-api")
+                                .text_size(11.5)
+                                .text_color(pal.text_muted);
+                            ui.row().w_fill().gap(8).children(|ui| {
+                                ui.row().w_fill().children(|ui| {
+                                    ui.text_input(&mut self.tr_cfg.volc_access_key)
+                                        .placeholder("Access Key ID (AK)");
+                                });
+                                ui.row().w_fill().children(|ui| {
+                                    ui.text_input(&mut self.tr_cfg.volc_secret_key)
+                                        .placeholder("Secret Access Key (SK)");
+                                });
+                            });
+                        });
+
+                        ui.row().w_fill().h(1).bg(pal.divider);
+
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.text("百度翻译（通用文本翻译）")
+                                .text_size(13)
+                                .text_color(pal.text_primary);
+                            ui.text("fanyi-api.baidu.com/product/113")
+                                .text_size(11.5)
+                                .text_color(pal.text_muted);
+                            ui.row().w_fill().gap(8).children(|ui| {
+                                ui.row().w_fill().children(|ui| {
+                                    ui.text_input(&mut self.tr_cfg.baidu_app_id)
+                                        .placeholder("APP ID");
+                                });
+                                ui.row().w_fill().children(|ui| {
+                                    ui.text_input(&mut self.tr_cfg.baidu_secret_key)
+                                        .placeholder("密钥 (Secret Key)");
+                                });
+                            });
+                        });
+
+                        ui.row().w_fill().h(1).bg(pal.divider);
+
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.text("阿里云翻译（机器翻译通用版）")
+                                .text_size(13)
+                                .text_color(pal.text_primary);
+                            ui.text("mt.aliyuncs.com · TranslateGeneral")
+                                .text_size(11.5)
+                                .text_color(pal.text_muted);
+                            ui.row().w_fill().gap(8).children(|ui| {
+                                ui.row().w_fill().children(|ui| {
+                                    ui.text_input(&mut self.tr_cfg.aliyun_access_key_id)
+                                        .placeholder("AccessKey ID");
+                                });
+                                ui.row().w_fill().children(|ui| {
+                                    ui.text_input(&mut self.tr_cfg.aliyun_access_key_secret)
+                                        .placeholder("AccessKey Secret");
+                                });
+                            });
                         });
                     });
 

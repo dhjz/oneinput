@@ -26,7 +26,7 @@
   - 识别结果默认点击整条即复制；URL 额外提供打开链接图标。
 - **网络、翻译与效率工具**：
   - 输入 `ip` 或 `ip:port` 时后台异步探测 TCP 可达性并显示延迟角标，支持 SSH / RDP / 端口探测等快捷动作。
-  - 支持 `tr ` / `翻译 ` 或切换翻译模式进行多平台免 Key 并发翻译。
+  - 支持 `tr ` / `翻译 ` 或切换翻译模式进行多平台并发翻译（免 Key + 可选火山 / 百度 / 阿里云 API Key，见下文「翻译配置」）。
   - 支持拖入普通文件计算 MD5 / SHA-256。
   - 自动模式支持自定义优先级（优先文件 / 优先网页），输入正则前缀始终走文件检索。
 - **系统集成与设置**：
@@ -46,6 +46,44 @@ OneInput 采用便携设计，配置自动保存在程序同目录的 `data\conf
 - `expand_on_focus`：空输入框聚焦时是否自动展开模式选项（默认 `false`）
 - `max_file_results`：文件搜索最大展示条数（默认 `100`）
 - `hotkey_alt_space` / `hotkey_text`：全局唤醒快捷键开关与组合键（默认 `Alt+Space`）
+
+## 翻译配置（可选 API Key）
+
+切换到「翻译」模式，或在输入框输入 `tr <文本>` / `翻译 <文本>` 后**按回车**，即可并发请求多个翻译平台并流式展示结果（输入过程中不发起请求，避免消耗 API 额度）。
+
+### 支持的翻译渠道
+
+| 渠道 | 徽标 | 是否需要 Key | 源语种处理 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| Google | `GOOGLE` | 否 | 按中/英自动切换 | 免 Key 并发 |
+| MyMemory | `MYMEM` | 否 | 按中/英自动切换 | 免 Key 并发 |
+| 有道词典 | `有道` | 否 | 接口自动识别 | 免 Key 并发 |
+| **火山翻译** | `火山` | 是（AK / SK） | 按中/英自动切换 | 需在 `translate.json` 或设置页填写；V4 `HMAC-SHA256` 签名 |
+| **百度翻译** | `百度` | 是（APP ID / 密钥） | `from=auto` 自动识别 | 需在 `translate.json` 或设置页填写；`MD5` 签名 |
+| **阿里云翻译** | `阿里` | 是（AccessKey ID / Secret） | `SourceLanguage=auto` 自动识别 | 需在 `translate.json` 或设置页填写；`ACS3-HMAC-SHA256` 签名 |
+
+> **自动中英互译规则**：程序通过 `has_cjk` 检测输入是否包含中文汉字（`\u{4E00}–\u{9FFF}`）：含中文时目标语言设为英文（`en`），不含中文时目标语言设为中文（`zh` / `zh-CN`）。
+
+### 独立配置文件 `data\translate.json`
+
+翻译 API 密钥单独存放在程序同目录的 `data\translate.json`，与 `config.json` / `config.toml` 解耦，方便单独分发或替换。触发翻译时会实时读取该文件，**替换文件后无需重启即可生效**；也可在设置窗口的「翻译 API」卡片中直接填写并保存。
+
+```json
+{
+  "volc_access_key": "",
+  "volc_secret_key": "",
+  "baidu_app_id": "",
+  "baidu_secret_key": "",
+  "aliyun_access_key_id": "",
+  "aliyun_access_key_secret": ""
+}
+```
+
+留空的平台会自动跳过，仅启用免 Key 翻译。
+
+- 火山翻译 API 文档：<https://docs.volcengine.com/docs/machine-translation/text-translation-api?lang=zh>
+- 百度翻译通用文本翻译：<https://fanyi-api.baidu.com/product/113>
+- 阿里云机器翻译（`mt.aliyuncs.com` · `TranslateGeneral`）
 
 ## 自己编译
 

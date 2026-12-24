@@ -1,6 +1,6 @@
 [package]
 name = "oneinput"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.89"
 description = "OneInput · Windows 11 任务栏置顶万能输入框（Rust + CPUI 0.4.3）"
@@ -20,6 +20,7 @@ incremental = false
 
 [dependencies]
 cpui = { version = "=0.4.3", features = ["png"] }
+native-tls = "0.2"
 qrcode = { version = "0.14", default-features = false }
 regex-lite = "0.1"
 rqrr = { version = "0.8", default-features = false }

@@ -650,6 +650,8 @@ impl DropdownLayout {
                     DROP_FILE_ROW_H
                 } else if hovered == Some(idx) && is_qr_result_item(item) {
                     qr_expanded_row_height(&item.title).unwrap_or(DROP_ROW_H)
+                } else if hovered == Some(idx) && is_translate_result_item(item) {
+                    translate_expanded_row_height(&item.title).unwrap_or(DROP_ROW_H)
                 } else {
                     DROP_ROW_H
                 };
@@ -749,6 +751,18 @@ pub fn is_qr_result_item(item: &ResultItem) -> bool {
         && matches!(item.badge.as_str(), "QR" | "URL")
 }
 
+pub fn is_translate_result_item(item: &ResultItem) -> bool {
+    matches!(item.action, ActionKind::Copy { ref text } if !text.is_empty())
+        && matches!(
+            item.badge.as_str(),
+            "GOOGLE" | "MYMEM" | "有道" | "火山" | "百度" | "阿里"
+        )
+}
+
+pub fn is_expandable_result_item(item: &ResultItem) -> bool {
+    is_qr_result_item(item) || is_translate_result_item(item)
+}
+
 /// 按视觉宽度估算（ASCII=1, CJK=2）将长二维码文本换行，最多 `max_lines` 行。
 fn wrap_qr_lines(s: &str, max_units: usize, max_lines: usize) -> Vec<String> {
     let mut lines = Vec::new();
@@ -799,6 +813,14 @@ fn qr_expanded_row_height(title: &str) -> Option<f32> {
         return None;
     }
     Some(DROP_ROW_H + (lines.len() as f32) * 16.5 + 8.0)
+}
+
+fn translate_expanded_row_height(title: &str) -> Option<f32> {
+    let lines = wrap_qr_lines(title, 38, 14);
+    if lines.len() <= 1 {
+        return None;
+    }
+    Some(DROP_ROW_H + ((lines.len() - 1) as f32) * 17.5 + 2.0)
 }
 
 fn rect_contains(r: Rect, x: f32, y: f32) -> bool {
@@ -1377,6 +1399,9 @@ impl App for DropdownFrameApp {
                                 0.0
                             };
 
+                            let is_tr_expanded = !is_menu
+                                && is_translate_result_item(item)
+                                && row_r.h > DROP_ROW_H + 2.0;
                             if is_qr_expanded {
                                 let tip_f = Font::ui(11.5);
                                 p.text(
@@ -1392,6 +1417,16 @@ impl App for DropdownFrameApp {
                                     let shown = truncate_fit(p, line_f, line, (row_r.w - 20.0).max(40.0));
                                     p.text(line_f, (row_r.x + 10.0, ly), &shown, pal.text_primary);
                                     ly += 16.5;
+                                }
+                            } else if is_tr_expanded {
+                                // 翻译结果原地向下展开：首行位置/字号与收起态完全一致，无提示文字和额外按钮，更丝滑
+                                let lines = wrap_qr_lines(&item.title, 38, 14);
+                                let avail_w = (row_r.x + row_r.w - 10.0 - tx).max(40.0);
+                                let mut ly = row_r.y + (DROP_ROW_H - 14.0) * 0.5;
+                                for line in &lines {
+                                    let shown = truncate_fit(p, title_f, line, avail_w);
+                                    p.text(title_f, (tx, ly), &shown, pal.text_primary);
+                                    ly += 17.5;
                                 }
                             } else {
                             let sub_f = Font::ui(11.5);

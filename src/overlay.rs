@@ -807,42 +807,44 @@ impl AppState {
             self.base_items.clear();
         }
 
-        // 若处于翻译模式或输入了 `tr ` / `翻译 `，并发请求多平台免 Key 翻译并流式追加结果
-        let tr_query = if self.mode == InputMode::Translate {
-            let t = q.trim();
-            if t.is_empty() { None } else { Some(t.to_string()) }
-        } else {
-            q.strip_prefix("tr ")
-                .or_else(|| q.strip_prefix("翻译 "))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        };
+        // 若处于翻译模式或输入了 `tr ` / `翻译 `，仅在回车（或点击提示项）时才触发并发翻译，避免输入过程消耗额度
+        let tr_query = self.current_tr_query();
         if let Some(tq) = tr_query {
+            let max_chars = crate::config::TranslateConfig::load().max_chars;
+            let char_count = tq.chars().count();
             if self.last_tr_query != tq {
-                self.last_tr_query = tq.clone();
-                self.tr_results.clear();
-                let tx = self.tr_tx.clone();
-                let hwnd = self.bar_hwnd as isize;
-                let key = tq.clone();
-                crate::tools::translate_concurrent(tq, move |hit| {
-                    let _ = tx.send(TranslateMsg {
-                        query: key.clone(),
-                        provider: hit.provider,
-                        text: hit.text,
+                if max_chars > 0 && char_count > max_chars {
+                    items.push(ResultItem {
+                        title: format!("超过翻译字数上限（{char_count}/{max_chars} 字）"),
+                        subtitle: "可在设置中调整翻译字数上限".to_string(),
+                        badge: "TR".to_string(),
+                        is_file: false,
+                        action: ActionKind::Copy { text: String::new() },
+                        alt_action: None,
+                        file_meta: None,
                     });
-                    unsafe {
-                        PostMessageW(hwnd as HWND, WM_TRANSLATE_DONE, 0, 0);
-                    }
-                });
-            }
-            if self.tr_results.is_empty() {
+                } else {
+                    items.push(ResultItem {
+                        title: format!("按回车翻译：{tq}"),
+                        subtitle: String::new(),
+                        badge: "TR".to_string(),
+                        is_file: false,
+                        action: ActionKind::Exec {
+                            command: "__translate_now__".to_string(),
+                        },
+                        alt_action: None,
+                        file_meta: None,
+                    });
+                }
+            } else if self.tr_results.is_empty() {
                 items.push(ResultItem {
                     title: "正在并发翻译...".to_string(),
                     subtitle: String::new(),
                     badge: "TR".to_string(),
                     is_file: false,
                     action: ActionKind::Copy { text: String::new() },
-                    alt_action: None, file_meta: None,
+                    alt_action: None,
+                    file_meta: None,
                 });
             } else {
                 items.extend(self.tr_results.clone());
@@ -1398,6 +1400,61 @@ impl AppState {
         }
     }
 
+    fn current_tr_query(&self) -> Option<String> {
+        let q = self.query.trim();
+        if self.mode == InputMode::Translate {
+            if q.is_empty() {
+                None
+            } else {
+                Some(q.to_string())
+            }
+        } else {
+            q.strip_prefix("tr ")
+                .or_else(|| q.strip_prefix("翻译 "))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        }
+    }
+
+    fn trigger_translate(&mut self) {
+        let Some(tq) = self.current_tr_query() else {
+            return;
+        };
+        let tr_cfg = crate::config::TranslateConfig::load();
+        let char_count = tq.chars().count();
+        if tr_cfg.max_chars > 0 && char_count > tr_cfg.max_chars {
+            self.set_toast(format!("超过字数上限（{char_count}/{} 字）", tr_cfg.max_chars));
+            return;
+        }
+        self.last_tr_query = tq.clone();
+        self.tr_results.clear();
+        let tx = self.tr_tx.clone();
+        let hwnd = self.bar_hwnd as isize;
+        let key = tq.clone();
+        let keys = crate::tools::TranslateKeys {
+            volc_access_key: tr_cfg.volc_access_key,
+            volc_secret_key: tr_cfg.volc_secret_key,
+            baidu_app_id: tr_cfg.baidu_app_id,
+            baidu_secret_key: tr_cfg.baidu_secret_key,
+            aliyun_access_key_id: tr_cfg.aliyun_access_key_id,
+            aliyun_access_key_secret: tr_cfg.aliyun_access_key_secret,
+        };
+        crate::tools::translate_concurrent(tq, keys, move |hit| {
+            let _ = tx.send(TranslateMsg {
+                query: key.clone(),
+                provider: hit.provider,
+                text: hit.text,
+            });
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_TRANSLATE_DONE, 0, 0);
+            }
+        });
+        self.refresh_results();
+        if self.drop_visible {
+            self.reposition_dropdown();
+        }
+    }
+
     fn run_selected(&mut self, use_alt: bool) {
         if self.mode_menu_open {
             self.select_mode_at(self.selected);
@@ -1413,6 +1470,9 @@ impl AppState {
         };
 
         match action {
+            ActionKind::Exec { ref command } if command == "__translate_now__" => {
+                self.trigger_translate();
+            }
             ActionKind::Exec { ref command } if command == "__open_settings__" => {
                 self.context_menu_open = false;
                 let cfg = self.cfg.clone();
@@ -2547,7 +2607,7 @@ unsafe extern "system" fn drop_wnd_proc(
                     let had_qr = st
                         .drop_hovered
                         .and_then(|i| st.items.get(i))
-                        .is_some_and(crate::ui::is_qr_result_item);
+                        .is_some_and(crate::ui::is_expandable_result_item);
                     st.drop_hovered = None;
                     st.toolbar_hover = None;
                     st.action_hover = None;
@@ -2640,10 +2700,10 @@ unsafe extern "system" fn drop_wnd_proc(
                     let old_qr = st
                         .drop_hovered
                         .and_then(|i| st.items.get(i))
-                        .is_some_and(crate::ui::is_qr_result_item);
+                        .is_some_and(crate::ui::is_expandable_result_item);
                     let new_qr = rhit
                         .and_then(|i| st.items.get(i))
-                        .is_some_and(crate::ui::is_qr_result_item);
+                        .is_some_and(crate::ui::is_expandable_result_item);
                     qr_height_changed = old_qr || new_qr;
                     st.drop_hovered = rhit;
                     if let Some(idx) = rhit {
