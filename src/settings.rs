@@ -31,6 +31,54 @@ fn settings_pids() -> &'static std::sync::Mutex<Vec<u32>> {
     PIDS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
+fn settings_pid_file() -> std::path::PathBuf {
+    data_dir().join("settings.pid")
+}
+
+fn record_settings_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    if let Ok(mut list) = settings_pids().lock() {
+        if !list.contains(&pid) {
+            list.push(pid);
+        }
+    }
+    let path = settings_pid_file();
+    let mut pids: Vec<u32> = std::fs::read_to_string(&path)
+        .map(|s| s.lines().filter_map(|l| l.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    if !pids.contains(&pid) {
+        pids.push(pid);
+        let text = pids
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let _ = std::fs::write(&path, text);
+    }
+}
+
+fn remove_settings_pid(pid: u32) {
+    if let Ok(mut list) = settings_pids().lock() {
+        list.retain(|&p| p != pid);
+    }
+    let path = settings_pid_file();
+    if let Ok(s) = std::fs::read_to_string(&path) {
+        let remain: Vec<String> = s
+            .lines()
+            .filter_map(|l| l.trim().parse::<u32>().ok())
+            .filter(|&p| p != pid)
+            .map(|p| p.to_string())
+            .collect();
+        if remain.is_empty() {
+            let _ = std::fs::remove_file(&path);
+        } else {
+            let _ = std::fs::write(&path, remain.join("\n"));
+        }
+    }
+}
+
 /// 由主进程调用：若已有设置窗口则激活前置，否则启动独立 `--settings` 子进程。
 pub fn open_settings_window(_cfg: AppConfig, _notify_hwnd: isize) {
     #[cfg(windows)]
@@ -45,19 +93,30 @@ pub fn open_settings_window(_cfg: AppConfig, _notify_hwnd: isize) {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Ok(child) = std::process::Command::new(exe).arg("--settings").spawn() {
-            if let Ok(mut list) = settings_pids().lock() {
-                list.push(child.id());
-            }
+            record_settings_pid(child.id());
         }
     }
 }
 
-/// 主进程退出时调用：一并结束所有 `--settings` 子进程，避免设置窗口孤立残留。
+/// 主进程退出时调用：一并结束所有 `--settings` 子进程（含历史遗留 PID），避免进程残留。
 pub fn close_settings_window() {
-    let pids: Vec<u32> = settings_pids()
+    let self_pid = std::process::id();
+    let mut pids: Vec<u32> = settings_pids()
         .lock()
         .map(|mut list| std::mem::take(&mut *list))
         .unwrap_or_default();
+    let path = settings_pid_file();
+    if let Ok(s) = std::fs::read_to_string(&path) {
+        for line in s.lines() {
+            if let Ok(p) = line.trim().parse::<u32>() {
+                if !pids.contains(&p) {
+                    pids.push(p);
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::Foundation::CloseHandle;
@@ -66,6 +125,9 @@ pub fn close_settings_window() {
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE;
         for pid in pids {
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
             let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
             if !handle.is_null() {
                 TerminateProcess(handle, 0);
@@ -85,6 +147,8 @@ fn find_bar_hwnd() -> HWND {
 }
 
 pub fn run_settings_process() {
+    let self_pid = std::process::id();
+    record_settings_pid(self_pid);
     let cfg = AppConfig::load();
     let appearance = match cfg.theme {
         ThemeMode::Auto => Appearance::System,
@@ -103,6 +167,12 @@ pub fn run_settings_process() {
         options = options.icon(bmp);
     }
     let _ = cpui::run(options, SettingsApp::new(cfg));
+    remove_settings_pid(self_pid);
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
 }
 
 #[derive(Clone, Copy)]

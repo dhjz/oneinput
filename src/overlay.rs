@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM,
     IDI_APPLICATION, IMAGE_ICON, KillTimer, LoadCursorW, LoadIconW, LoadImageW, MF_SEPARATOR,
     MF_STRING, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSCREEN,
-    SM_CYSCREEN, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor,
+    SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenu, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_DESTROY, WM_HOTKEY,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
@@ -184,43 +184,62 @@ fn is_system_dark() -> bool {
     }
 }
 
-#[allow(dead_code)]
-fn is_foreground_fullscreen() -> bool {
+fn is_foreground_fullscreen_on_bar(bar_hwnd: HWND, drop_hwnd: HWND) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.is_null() {
+        if fg.is_null() || fg == bar_hwnd || fg == drop_hwnd {
             return false;
         }
-        let tb = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
-        if fg == tb {
-            return false;
+        // 忽略桌面与任务栏窗口
+        let mut cls_buf = [0u16; 64];
+        let cls_len = windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW(
+            fg,
+            cls_buf.as_mut_ptr(),
+            cls_buf.len() as i32,
+        );
+        if cls_len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+            if matches!(
+                cls.as_str(),
+                "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
+            ) {
+                return false;
+            }
         }
         let mut wr: RECT = std::mem::zeroed();
         if GetWindowRect(fg, &mut wr) == 0 {
             return false;
         }
-        let pt = POINT {
+        let fg_pt = POINT {
             x: wr.left + (wr.right - wr.left) / 2,
             y: wr.top + (wr.bottom - wr.top) / 2,
         };
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+        let fg_mon = MonitorFromPoint(fg_pt, MONITOR_DEFAULTTOPRIMARY);
+
+        let mut br: RECT = std::mem::zeroed();
+        if GetWindowRect(bar_hwnd, &mut br) == 0 {
+            return false;
+        }
+        let bar_pt = POINT {
+            x: br.left + (br.right - br.left) / 2,
+            y: br.top + (br.bottom - br.top) / 2,
+        };
+        let bar_mon = MonitorFromPoint(bar_pt, MONITOR_DEFAULTTOPRIMARY);
+        if fg_mon != bar_mon {
+            return false;
+        }
+
         let mut mi: MONITORINFO = std::mem::zeroed();
         mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(mon, &mut mi) == 0 {
+        if GetMonitorInfoW(fg_mon, &mut mi) == 0 {
             return false;
         }
         let mr = mi.rcMonitor;
-        // 只在主屏真正全屏独占/覆盖任务栏时隐藏
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
-        let on_primary = mr.left == 0 && mr.top == 0 && mr.right == sw && mr.bottom == sh;
-        on_primary
-            && wr.left <= mr.left
-            && wr.top <= mr.top
-            && wr.right >= mr.right
-            && wr.bottom >= mr.bottom
-            && (wr.right - wr.left) >= sw
-            && (wr.bottom - wr.top) >= sh
+        // 容许 2px 误差，覆盖浏览器 F11 / 远程桌面 / 无边框全屏游戏
+        wr.left <= mr.left + 2
+            && wr.top <= mr.top + 2
+            && wr.right >= mr.right - 2
+            && wr.bottom >= mr.bottom - 2
     }
 }
 
@@ -1274,6 +1293,7 @@ impl AppState {
     }
 
     fn show_focus(&mut self) {
+        self.hidden_by_fullscreen = false;
         self.dark = self.resolve_dark();
         if !self.focused {
             // 重新唤起弹窗时筛选条件回到默认（排序方式仍沿用 config.json）
@@ -1411,7 +1431,7 @@ impl AppState {
             ActionKind::Exec { ref command } if command == "__quit__" => {
                 crate::settings::close_settings_window();
                 remove_tray_icon(self.bar_hwnd);
-                std::process::exit(0);
+                force_exit_self();
             }
             ActionKind::ToggleSide => {
                 self.context_menu_open = false;
@@ -1495,7 +1515,7 @@ impl AppState {
             MENU_QUIT => {
                 crate::settings::close_settings_window();
                 remove_tray_icon(self.bar_hwnd);
-                std::process::exit(0);
+                force_exit_self();
             }
             _ => {}
         }
@@ -2135,6 +2155,25 @@ unsafe extern "system" fn bar_wnd_proc(
                     }
                 }
                 TIMER_POSITION => {
+                    let fs = !st.focused
+                        && !st.native_menu_open
+                        && is_foreground_fullscreen_on_bar(st.bar_hwnd, st.drop_hwnd);
+                    if fs {
+                        if !st.hidden_by_fullscreen {
+                            st.hidden_by_fullscreen = true;
+                            unsafe {
+                                ShowWindow(st.bar_hwnd, SW_HIDE);
+                                ShowWindow(st.drop_hwnd, SW_HIDE);
+                            }
+                        }
+                        return;
+                    }
+                    if st.hidden_by_fullscreen {
+                        st.hidden_by_fullscreen = false;
+                        unsafe {
+                            ShowWindow(st.bar_hwnd, 4); // SW_SHOWNOACTIVATE
+                        }
+                    }
                     st.dark = st.resolve_dark();
                     st.sync_position();
                 }
@@ -2437,6 +2476,7 @@ unsafe extern "system" fn bar_wnd_proc(
                 UnregisterHotKey(hwnd, HOTKEY_FOCUS);
                 KillTimer(hwnd, TIMER_CARET);
                 KillTimer(hwnd, TIMER_POSITION);
+                crate::settings::close_settings_window();
                 remove_tray_icon(hwnd);
                 PostQuitMessage(0);
             }
@@ -3165,6 +3205,15 @@ fn push_qr_decode_rows(rows: &mut Vec<ResultItem>, label: &str, res: Result<Vec<
             });
         }
     }
+}
+
+fn force_exit_self() -> ! {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+    std::process::exit(0);
 }
 
 fn web_fallback_items(q: &str) -> Vec<ResultItem> {
