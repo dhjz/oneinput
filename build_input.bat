@@ -47,7 +47,7 @@ goto :eof
 :do_release
 call :build_release
 if errorlevel 1 goto :fail
-echo Done! Output: "%~dp0target\release\oneinput.exe"
+echo Done! Output: "%~dp0target\release\OneInput.exe"
 if "%~1"=="" pause
 goto :eof
 
@@ -58,9 +58,9 @@ if not exist "%~dp0dist" mkdir "%~dp0dist"
 set "ZIP=%~dp0dist\OneInput.%VER%.win_x64.zip"
 echo [OneInput] Packaging "!ZIP!"...
 if exist "%~dp0data" (
-    powershell -NoProfile -Command "Compress-Archive -Path '%~dp0target\release\oneinput.exe','%~dp0data' -DestinationPath '!ZIP!' -Force"
+    powershell -NoProfile -Command "Compress-Archive -Path '%~dp0target\release\OneInput.exe','%~dp0data' -DestinationPath '!ZIP!' -Force"
 ) else (
-    powershell -NoProfile -Command "Compress-Archive -Path '%~dp0target\release\oneinput.exe' -DestinationPath '!ZIP!' -Force"
+    powershell -NoProfile -Command "Compress-Archive -Path '%~dp0target\release\OneInput.exe' -DestinationPath '!ZIP!' -Force"
 )
 if errorlevel 1 goto :fail
 echo Done! Output in "%~dp0dist\"
@@ -72,11 +72,11 @@ echo [OneInput] Building release binary...
 cargo build --release
 if errorlevel 1 exit /b %errorlevel%
 if not exist "%~dp0dist" mkdir "%~dp0dist"
-copy /y "%~dp0target\release\oneinput.exe" "%~dp0dist\oneinput.exe" >nul
+copy /y "%~dp0target\release\OneInput.exe" "%~dp0dist\OneInput.exe" >nul
 if errorlevel 1 (
-    echo [WARN] Failed to update "%~dp0dist\oneinput.exe" ^(is OneInput still running?^).
+    echo [WARN] Failed to update "%~dp0dist\OneInput.exe" ^(is OneInput still running?^).
 ) else (
-    echo [OneInput] Updated "%~dp0dist\oneinput.exe"
+    echo [OneInput] Updated "%~dp0dist\OneInput.exe"
 )
 if exist "%~dp0data" (
     if not exist "%~dp0target\release\data" mkdir "%~dp0target\release\data"

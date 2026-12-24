@@ -152,12 +152,24 @@ impl DCompSurface {
         }
     }
 
-    pub fn present(&self, offscreen: &Offscreen) {
+    pub fn present(&mut self, offscreen: &Offscreen) {
         let snap = offscreen.snapshot();
-        if snap.width != self.w
-            || snap.height != self.h
-            || snap.pixels.len() != (self.w * self.h) as usize
-        {
+        if snap.width == 0 || snap.height == 0 {
+            return;
+        }
+        // 自动对齐 SwapChain 与 Offscreen 的实际像素尺寸，避免 Win10/Win11 非整数 DPI 舍入相差 1px 导致整帧被静默丢弃
+        if snap.width != self.w || snap.height != self.h {
+            self.resize(snap.width, snap.height);
+        }
+        if snap.pixels.len() != (self.w * self.h) as usize {
+            crate::log::warn(format!(
+                "DCompSurface::present 尺寸不一致: snap={}x{} ({} px) vs surf={}x{}",
+                snap.width,
+                snap.height,
+                snap.pixels.len(),
+                self.w,
+                self.h
+            ));
             return;
         }
         unsafe {

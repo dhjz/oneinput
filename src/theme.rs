@@ -24,6 +24,23 @@ pub struct Palette {
     pub shadow: Color,
 }
 
+/// 解析 `#RGB` / `RGB` / `#RRGGBB` / `RRGGBB` 为 24-bit RGB。
+pub fn parse_hex_rgb(s: &str) -> Option<u32> {
+    let hex = s.trim().trim_start_matches('#');
+    match hex.len() {
+        3 => {
+            let mut out = 0u32;
+            for b in hex.bytes() {
+                let d = (b as char).to_digit(16)?;
+                out = (out << 8) | (d << 4) | d;
+            }
+            Some(out)
+        }
+        6 => u32::from_str_radix(hex, 16).ok(),
+        _ => None,
+    }
+}
+
 pub fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
@@ -48,9 +65,9 @@ pub fn palette(dark: bool) -> Palette {
         }
     } else {
         Palette {
-            pill_bg: Color::hex(0xFFFFFF).alpha(0.82),
+            pill_bg: Color::hex(0xF5F6FA).alpha(0.82),
             pill_bg_focus: Color::hex(0xFFFFFF).alpha(0.96),
-            pill_border: Color::hex(0x000000).alpha(0.12),
+            pill_border: Color::hex(0xC6CAD3).alpha(0.92),
             pill_border_focus: Color::hex(0x007AFF).alpha(0.88),
             drop_bg: Color::hex(0xFCFCFE).alpha(0.96),
             drop_border: Color::hex(0x000000).alpha(0.12),

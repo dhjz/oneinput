@@ -10,7 +10,10 @@ use cpui::{App, Appearance, Bitmap, Color, Locale, Options, Theme, Ui};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_USER};
 
-use crate::actions::shell_open;
+use crate::actions::{
+    GITHUB_REPO_URL, check_update_with_dialog, is_autostart_enabled, set_autostart_enabled,
+    shell_open,
+};
 use crate::config::{AppConfig, DefaultMode, DockSide, ThemeMode, data_dir};
 
 pub const WM_CONFIG_RELOAD: u32 = WM_USER + 15;
@@ -23,10 +26,32 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 由主进程调用：启动独立 `--settings` 子进程（若已有设置窗则不重复启动）。
+static SETTINGS_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 由主进程调用：启动独立 `--settings` 子进程。
 pub fn open_settings_window(_cfg: AppConfig, _notify_hwnd: isize) {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg("--settings").spawn();
+        if let Ok(child) = std::process::Command::new(exe).arg("--settings").spawn() {
+            SETTINGS_PID.store(child.id(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// 主进程退出时调用：一并结束 `--settings` 子进程，避免设置窗口孤立残留。
+pub fn close_settings_window() {
+    let pid = SETTINGS_PID.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !handle.is_null() {
+            TerminateProcess(handle, 0);
+            CloseHandle(handle);
+        }
     }
 }
 
@@ -109,6 +134,48 @@ fn dark_theme() -> Theme {
     }
 }
 
+fn inspect_arke_dir(raw: &str) -> (u8, String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (
+            0,
+            "留空则使用本地自建 data\\index.bin（Arke 默认在 ~\\AppData\\Local\\Arke）".to_string(),
+        );
+    }
+    let dir = crate::config::expand_user_path(trimmed);
+    if !dir.is_dir() {
+        return (2, "目录不存在，请检查路径是否正确".to_string());
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (2, "无法读取该目录（权限不足或路径异常）".to_string());
+    };
+    let mut bins = 0usize;
+    let mut deltas = 0usize;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if name.starts_with("index") && name.ends_with(".bin") {
+            bins += 1;
+        } else if name.starts_with("index") && name.ends_with(".delta") {
+            deltas += 1;
+        }
+    }
+    if bins == 0 {
+        (2, "目录存在，但未找到 index*.bin 索引文件".to_string())
+    } else if deltas > 0 {
+        (1, format!("有效：识别到 {bins} 个主索引（.bin），{deltas} 个增量（.delta）"))
+    } else {
+        (1, format!("有效：识别到 {bins} 个主索引（.bin）"))
+    }
+}
+
 fn read_index_status_summary() -> (String, String) {
     let status_path = data_dir().join("index_status.json");
     if let Ok(text) = std::fs::read_to_string(&status_path) {
@@ -117,6 +184,11 @@ fn read_index_status_summary() -> (String, String) {
                 .get("status")
                 .and_then(|x| x.as_str())
                 .unwrap_or("未知")
+                .to_string();
+            let source = v
+                .get("source")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
                 .to_string();
             let entries = v.get("entries").and_then(|x| x.as_u64()).unwrap_or(0);
             let bytes = v.get("bytes").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -135,7 +207,12 @@ fn read_index_status_summary() -> (String, String) {
             let detail = if st == "索引中" {
                 "正在后台扫描构建 data\\index.bin...".to_string()
             } else if entries > 0 {
-                let mut parts = vec![format!("{entries} 项"), format!("{mb:.1} MB")];
+                let mut parts = Vec::new();
+                if !source.is_empty() {
+                    parts.push(format!("来源：{source}"));
+                }
+                parts.push(format!("{entries} 项"));
+                parts.push(format!("{mb:.1} MB"));
                 if !dur.is_empty() {
                     parts.push(format!("耗时 {dur}"));
                 }
@@ -206,9 +283,12 @@ struct SettingsApp {
     height_text: String,
     offset_text: String,
     offset_y_text: String,
+    opacity_text: String,
+    border_color_text: String,
     max_entries_text: String,
     max_results_text: String,
     exclude_dirs_text: String,
+    autostart: bool,
     status: String,
 }
 
@@ -225,9 +305,12 @@ impl SettingsApp {
             height_text: format!("{}", cfg.height),
             offset_text: format!("{}", cfg.offset_x),
             offset_y_text: format!("{}", cfg.offset_y),
+            opacity_text: format!("{:.2}", cfg.bar_opacity),
+            border_color_text: cfg.bar_border_color.clone(),
             max_entries_text: format!("{}", cfg.max_index_entries),
             max_results_text: format!("{}", cfg.max_file_results),
             exclude_dirs_text: cfg.exclude_dirs.join("\n"),
+            autostart: is_autostart_enabled(),
             all_drives,
             selected_drives,
             cfg,
@@ -247,6 +330,20 @@ impl SettingsApp {
         }
         if let Ok(v) = self.offset_y_text.trim().parse::<f32>() {
             self.cfg.offset_y = v.clamp(-100.0, 100.0);
+        }
+        if let Ok(v) = self.opacity_text.trim().parse::<f32>() {
+            let norm = if v > 1.0 && v <= 100.0 { v / 100.0 } else { v };
+            self.cfg.bar_opacity = norm.clamp(0.0, 1.0);
+            self.opacity_text = format!("{:.2}", self.cfg.bar_opacity);
+        }
+        let raw_bc = self.border_color_text.trim();
+        if raw_bc.is_empty() {
+            self.cfg.bar_border_color.clear();
+            self.border_color_text.clear();
+        } else if let Some(rgb) = crate::theme::parse_hex_rgb(raw_bc) {
+            let norm = format!("#{rgb:06X}");
+            self.cfg.bar_border_color = norm.clone();
+            self.border_color_text = norm;
         }
         if let Ok(v) = self.max_entries_text.trim().parse::<usize>() {
             self.cfg.max_index_entries = v;
@@ -323,13 +420,17 @@ impl App for SettingsApp {
         let dark = matches!(self.cfg.theme, ThemeMode::Dark);
         let pal = pal_for(dark);
 
-        ui.scroll()
+        ui.column()
             .w_fill()
             .h_fill()
-            .p(20)
             .bg(pal.canvas_bg)
             .children(|ui| {
-                ui.column().w_fill().gap(14).children(|ui| {
+                ui.scroll()
+                    .w_fill()
+                    .h_fill()
+                    .p(20)
+                    .children(|ui| {
+                        ui.column().w_fill().gap(14).children(|ui| {
                     // 1. 外观与停靠
                     section_card(ui, pal, "外观与停靠", |ui| {
                         row_item(ui, pal, "停靠位置", "", |ui| {
@@ -384,19 +485,46 @@ impl App for SettingsApp {
 
                         ui.row().w_fill().h(1).bg(pal.divider);
 
-                        row_item(ui, pal, "全局热键 Alt+Space", "随时唤醒输入框", |ui| {
+                        row_item(ui, pal, "全局唤醒快捷键", "例如 Alt+Space / Ctrl+Space / Ctrl+Q", |ui| {
+                            ui.row().w(120.0).children(|ui| {
+                                ui.text_input(&mut self.cfg.hotkey_text)
+                                    .placeholder("Alt+Space");
+                            });
                             ui.switch(&mut self.cfg.hotkey_alt_space, "");
                         });
 
                         ui.row().w_fill().h(1).bg(pal.divider);
 
-                        row_item(ui, pal, "默认模式", "启动及重置时的默认模式", |ui| {
-                            for (m, label) in [
-                                (DefaultMode::Auto, "自动"),
-                                (DefaultMode::File, "文件"),
-                                (DefaultMode::Web, "网页"),
+                        let mut autostart_val = self.autostart;
+                        row_item(ui, pal, "开机自启", "随 Windows 登录自动启动", |ui| {
+                            ui.switch(&mut autostart_val, "");
+                        });
+                        if autostart_val != self.autostart {
+                            match set_autostart_enabled(autostart_val) {
+                                Ok(()) => {
+                                    self.autostart = is_autostart_enabled();
+                                    self.status = if self.autostart {
+                                        "已开启开机自启".to_string()
+                                    } else {
+                                        "已关闭开机自启".to_string()
+                                    };
+                                }
+                                Err(e) => {
+                                    self.autostart = is_autostart_enabled();
+                                    self.status = e;
+                                }
+                            }
+                        }
+
+                        ui.row().w_fill().h(1).bg(pal.divider);
+
+                        row_item(ui, pal, "自动模式优先", "启动始终为「自动」，通用关键词优先", |ui| {
+                            let is_web = self.cfg.default_mode == DefaultMode::Web;
+                            for (m, label, active) in [
+                                (DefaultMode::File, "文件", !is_web),
+                                (DefaultMode::Web, "网页", is_web),
                             ] {
-                                if self.cfg.default_mode == m {
+                                if active {
                                     if ui.button(label).primary().small().clicked() {
                                         self.cfg.default_mode = m;
                                     }
@@ -404,6 +532,57 @@ impl App for SettingsApp {
                                     self.cfg.default_mode = m;
                                 }
                             }
+                        });
+
+                        ui.row().w_fill().h(1).bg(pal.divider);
+
+                        row_item(ui, pal, "输入框主题", "可独立适配深/浅色任务栏", |ui| {
+                            for (mode, label) in [
+                                (ThemeMode::Auto, "跟随系统"),
+                                (ThemeMode::Light, "浅色"),
+                                (ThemeMode::Dark, "深色"),
+                            ] {
+                                if self.cfg.bar_theme == mode {
+                                    if ui.button(label).primary().small().clicked() {
+                                        self.cfg.bar_theme = mode;
+                                    }
+                                } else if ui.button(label).outline().small().clicked() {
+                                    self.cfg.bar_theme = mode;
+                                }
+                            }
+                        });
+
+                        ui.row().w_fill().h(1).bg(pal.divider);
+
+                        row_item(ui, pal, "输入框背景不透明度", "0.0–1.0（边框最低 0.2，文字不透明）", |ui| {
+                            ui.row().w(80.0).children(|ui| {
+                                ui.text_input(&mut self.opacity_text).placeholder("0.50");
+                            });
+                        });
+
+                        ui.row().w_fill().h(1).bg(pal.divider);
+
+                        row_item(ui, pal, "输入框边框颜色", "留空跟随主题（浅色默认 #C6CAD3）", |ui| {
+                            ui.row().gap(6.0).center().children(|ui| {
+                                let preview = crate::theme::parse_hex_rgb(&self.border_color_text)
+                                    .map(cpui::Color::hex)
+                                    .unwrap_or_else(|| cpui::Color::hex(0xC6CAD3));
+                                ui.row()
+                                    .w(18.0)
+                                    .h(18.0)
+                                    .rounded(4.0)
+                                    .bg(preview)
+                                    .border(1.0, pal.divider);
+                                ui.row().w(96.0).children(|ui| {
+                                    ui.text_input(&mut self.border_color_text).placeholder("#C6CAD3");
+                                });
+                            });
+                        });
+
+                        ui.row().w_fill().h(1).bg(pal.divider);
+
+                        row_item(ui, pal, "聚焦时自动展开", "空输入框聚焦时展开模式选项", |ui| {
+                            ui.switch(&mut self.cfg.expand_on_focus, "");
                         });
                     });
 
@@ -451,7 +630,14 @@ impl App for SettingsApp {
                                 .text_size(13)
                                 .text_color(pal.text_primary);
                             ui.text_input(&mut self.cfg.arke_data_dir)
-                                .placeholder(r"例如 E:\Programs\Arke\AppData");
+                                .placeholder(r"例如 ~\AppData\Local\Arke");
+                            let (level, hint) = inspect_arke_dir(&self.cfg.arke_data_dir);
+                            let hint_color = match level {
+                                1 => Color::hex(0x28CD41),
+                                2 => Color::hex(0xFF453A),
+                                _ => pal.text_muted,
+                            };
+                            ui.text(hint).text_size(11.5).text_color(hint_color);
                         });
 
                         ui.row().w_fill().h(1).bg(pal.divider);
@@ -537,24 +723,48 @@ impl App for SettingsApp {
                         });
                     });
 
-                    // 底部操作栏
-                    ui.row()
-                        .w_fill()
-                        .items_center()
-                        .gap(8)
-                        .children(|ui| {
-                            if ui.button("保存并生效").primary().clicked() {
-                                self.save_and_notify();
-                            }
-                            if ui.button("打开 data 目录").ghost().clicked() {
-                                shell_open(&data_dir().to_string_lossy());
-                            }
-                            ui.column().w_fill();
-                            ui.text(self.status.clone())
-                                .text_size(12)
-                                .text_color(pal.text_muted);
-                        });
+                    // 4. 关于与更新
+                    section_card(ui, pal, "关于与更新", |ui| {
+                        row_item(
+                            ui,
+                            pal,
+                            &format!("OneInput v{}", env!("CARGO_PKG_VERSION")),
+                            "github.com/dhjz/oneinput",
+                            |ui| {
+                                if ui.button("检查更新").primary().small().clicked() {
+                                    self.status = "正在检查 GitHub 更新...".to_string();
+                                    check_update_with_dialog();
+                                }
+                                if ui.button("GitHub").ghost().small().clicked() {
+                                    shell_open(GITHUB_REPO_URL);
+                                }
+                            },
+                        );
+                    });
                 });
+            });
+
+                // 固定底部操作栏
+                ui.row().w_fill().h(1).bg(pal.divider);
+                ui.row()
+                    .w_fill()
+                    .bg(pal.card_bg)
+                    .px(20)
+                    .py(12)
+                    .items_center()
+                    .gap(8)
+                    .children(|ui| {
+                        if ui.button("保存并生效").primary().clicked() {
+                            self.save_and_notify();
+                        }
+                        if ui.button("打开 data 目录").ghost().clicked() {
+                            shell_open(&data_dir().to_string_lossy());
+                        }
+                        ui.column().w_fill();
+                        ui.text(self.status.clone())
+                            .text_size(12)
+                            .text_color(pal.text_muted);
+                    });
             });
     }
 }

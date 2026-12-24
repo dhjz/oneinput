@@ -910,3 +910,246 @@ pub fn show_qr_popup(text: String) {
         }
     });
 }
+
+/// 判断文件扩展名是否为 WIC 支持的常见图片格式。
+pub fn is_image_file(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "tif" | "tiff" | "ico"
+    )
+}
+
+/// 使用 Windows 内置 WIC 解码图片 + `rqrr` 识别图中二维码（支持 PNG/JPG/BMP/GIF/WebP/TIFF 等）。
+#[cfg(windows)]
+pub fn decode_qr_file(path: &std::path::Path) -> Result<Vec<String>, String> {
+    use windows::Win32::Foundation::GENERIC_READ;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, IWICImagingFactory, WICDecodeMetadataCacheOnLoad,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    };
+    use windows::core::PCWSTR;
+
+    let wpath: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("初始化 WIC 失败: {e}"))?;
+        let decoder = factory
+            .CreateDecoderFromFilename(
+                PCWSTR(wpath.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+            )
+            .map_err(|e| format!("读取图片失败: {e}"))?;
+        decode_qr_wic_decoder(&factory, &decoder)
+    }
+}
+
+/// 直接在内存中解码 PNG/JPEG/WebP 等编码图片字节中的二维码（不落盘，用完即释放）。
+#[cfg(windows)]
+pub fn decode_qr_encoded_bytes(bytes: &[u8]) -> Result<Vec<String>, String> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, IWICImagingFactory, WICDecodeMetadataCacheOnLoad,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    };
+
+    if bytes.is_empty() {
+        return Err("剪贴板图片数据为空".to_string());
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("初始化 WIC 失败: {e}"))?;
+        let stream = factory
+            .CreateStream()
+            .map_err(|e| format!("创建内存流失败: {e}"))?;
+        stream
+            .InitializeFromMemory(bytes)
+            .map_err(|e| format!("加载内存图片失败: {e}"))?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .map_err(|e| format!("解码内存图片失败: {e}"))?;
+        decode_qr_wic_decoder(&factory, &decoder)
+    }
+}
+
+#[cfg(windows)]
+fn decode_qr_wic_decoder(
+    factory: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    decoder: &windows::Win32::Graphics::Imaging::IWICBitmapDecoder,
+) -> Result<Vec<String>, String> {
+    use windows::Win32::Graphics::Imaging::{
+        GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
+    };
+    unsafe {
+        let frame = decoder
+            .GetFrame(0)
+            .map_err(|e| format!("读取图片帧失败: {e}"))?;
+        let converter = factory
+            .CreateFormatConverter()
+            .map_err(|e| format!("创建像素转换器失败: {e}"))?;
+        converter
+            .Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .map_err(|e| format!("转换像素格式失败: {e}"))?;
+
+        let mut w = 0u32;
+        let mut h = 0u32;
+        converter
+            .GetSize(&mut w, &mut h)
+            .map_err(|e| format!("获取图片尺寸失败: {e}"))?;
+        if w == 0 || h == 0 || w > 8192 || h > 8192 {
+            return Err("图片尺寸无效或过大".to_string());
+        }
+
+        let stride = w * 4;
+        let mut bgra = vec![0u8; (stride * h) as usize];
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut bgra)
+            .map_err(|e| format!("读取像素数据失败: {e}"))?;
+        decode_qr_bgra(w, h, &bgra)
+    }
+}
+
+/// 直接在内存中解码剪贴板 `CF_DIB` / `CF_DIBV5` 位图中的二维码（不落盘，用完即释放）。
+pub fn decode_qr_dib(dib: &[u8]) -> Result<Vec<String>, String> {
+    if dib.len() < 40 {
+        return Err("DIB 头长度不足".to_string());
+    }
+    let bi_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
+    let width = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]);
+    let height_raw = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]);
+    let bit_count = u16::from_le_bytes([dib[14], dib[15]]);
+    let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+    let clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]) as usize;
+
+    if bi_size < 40 || width <= 0 || height_raw == 0 {
+        return Err("DIB 尺寸无效".to_string());
+    }
+    let top_down = height_raw < 0;
+    let w = width as usize;
+    let h = height_raw.unsigned_abs() as usize;
+    if w > 8192 || h > 8192 {
+        return Err("DIB 图片过大".to_string());
+    }
+    let masks_extra = if compression == 3 && bi_size == 40 {
+        12usize
+    } else {
+        0
+    };
+    let palette_bytes = if bit_count <= 8 {
+        (if clr_used == 0 { 1 << bit_count } else { clr_used }) * 4
+    } else {
+        0
+    };
+    let px_off = bi_size.saturating_add(masks_extra).saturating_add(palette_bytes);
+    if px_off >= dib.len() {
+        return Err("DIB 像素数据偏移越界".to_string());
+    }
+    let pixels = &dib[px_off..];
+    let mut bgra = vec![255u8; w * h * 4];
+
+    match bit_count {
+        32 => {
+            let row_stride = w * 4;
+            if pixels.len() < row_stride * h {
+                return Err("DIB 32位像素数据不完整".to_string());
+            }
+            for y in 0..h {
+                let src_y = if top_down { y } else { h - 1 - y };
+                let src = &pixels[src_y * row_stride..(src_y + 1) * row_stride];
+                let dst = &mut bgra[y * row_stride..(y + 1) * row_stride];
+                dst.copy_from_slice(src);
+            }
+            let any_alpha = bgra.chunks_exact(4).any(|p| p[3] != 0);
+            if !any_alpha {
+                for p in bgra.chunks_exact_mut(4) {
+                    p[3] = 255;
+                }
+            }
+        }
+        24 => {
+            let row_stride = (w * 3 + 3) & !3;
+            if pixels.len() < row_stride * h {
+                return Err("DIB 24位像素数据不完整".to_string());
+            }
+            for y in 0..h {
+                let src_y = if top_down { y } else { h - 1 - y };
+                let src = &pixels[src_y * row_stride..];
+                for x in 0..w {
+                    let s = x * 3;
+                    let d = (y * w + x) * 4;
+                    bgra[d] = src[s];
+                    bgra[d + 1] = src[s + 1];
+                    bgra[d + 2] = src[s + 2];
+                    bgra[d + 3] = 255;
+                }
+            }
+        }
+        other => return Err(format!("暂不支持 {other} 位剪贴板位图")),
+    }
+    decode_qr_bgra(w as u32, h as u32, &bgra)
+}
+
+fn decode_qr_bgra(w: u32, h: u32, bgra: &[u8]) -> Result<Vec<String>, String> {
+    let w_us = w as usize;
+    let h_us = h as usize;
+    if w_us == 0 || h_us == 0 || bgra.len() < w_us * h_us * 4 {
+        return Err("图片像素缓冲区无效".to_string());
+    }
+    let mut gray = Vec::with_capacity(w_us * h_us);
+    for px in bgra.chunks_exact(4).take(w_us * h_us) {
+        let b = px[0] as f32;
+        let g = px[1] as f32;
+        let r = px[2] as f32;
+        let a = px[3] as f32 / 255.0;
+        let cr = r * a + 255.0 * (1.0 - a);
+        let cg = g * a + 255.0 * (1.0 - a);
+        let cb = b * a + 255.0 * (1.0 - a);
+        let luma = (0.299 * cr + 0.587 * cg + 0.114 * cb).clamp(0.0, 255.0) as u8;
+        gray.push(luma);
+    }
+
+    let mut img = rqrr::PreparedImage::prepare_from_greyscale(w_us, h_us, |x, y| gray[y * w_us + x]);
+    let grids = img.detect_grids();
+    let mut results = Vec::new();
+    for grid in grids {
+        if let Ok((_meta, content)) = grid.decode() {
+            if !content.is_empty() {
+                results.push(content);
+            }
+        }
+    }
+    Ok(results)
+}
+
+#[cfg(not(windows))]
+pub fn decode_qr_file(_path: &std::path::Path) -> Result<Vec<String>, String> {
+    Err("仅支持 Windows".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn decode_qr_encoded_bytes(_bytes: &[u8]) -> Result<Vec<String>, String> {
+    Err("仅支持 Windows".to_string())
+}

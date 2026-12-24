@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use cpui::{Context, Offscreen};
@@ -13,43 +14,46 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MOD_ALT, MOD_NOREPEAT, RegisterHotKey, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    UnregisterHotKey, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
-    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
+    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
     NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    FindWindowW, FindWindowExW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION,
-    IMAGE_ICON, KillTimer, LoadCursorW, LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSCREEN,
+    AppendMenuW, CS_DBLCLKS, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DispatchMessageW, FindWindowW, FindWindowExW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+    IDI_APPLICATION, IMAGE_ICON, KillTimer, LoadCursorW, LoadIconW, LoadImageW, MF_SEPARATOR,
+    MF_STRING, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSCREEN,
     SM_CYSCREEN, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenu, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_DESTROY, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_USER,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 const WM_MOUSEWHEEL: u32 = 0x020A;
 
 use crate::actions::{
-    copy_to_clipboard, execute_action, handle_native_context_menu_msg, read_clipboard_text,
-    show_native_context_menu, tcp_probe,
+    ClipboardImage, copy_to_clipboard, execute_action, handle_native_context_menu_msg,
+    read_clipboard_files, read_clipboard_image, read_clipboard_text, show_native_context_menu,
+    tcp_probe,
 };
 use crate::arke_index::{FileCategory, FileSizeFilter, FileTimeFilter};
-use crate::config::{AppConfig, DefaultMode, DockSide, ThemeMode, data_dir};
+use crate::config::{AppConfig, DockSide, ThemeMode, data_dir};
 use crate::indexer::FileIndex;
 use crate::rules::{ActionKind, FileMeta, InputMode, ModeOption, ResultItem, RuleEngine};
-use crate::shell_icon::ShellIconCache;
+use crate::shell_icon::{ShellIconCache, ShellIconMsg};
 use crate::surface::DCompSurface;
 use crate::theme::make_theme;
 use crate::ui::{
-    ActiveToolbarMenu, BarFrameApp, CLEAR_BTN_W, DROP_WIDTH_CONTEXT, DROP_WIDTH_MENU,
-    DROP_WIDTH_RESULTS, DropdownFrameApp, FileRowAction, ProbeBadge, SELECT_BOX_W, ToolbarHit,
+    ActiveToolbarMenu, BarFrameApp, BarTextMetrics, CLEAR_BTN_W, DROP_WIDTH_CONTEXT,
+    DROP_WIDTH_MENU, DROP_WIDTH_RESULTS, DropdownFrameApp, FileRowAction, ProbeBadge, SELECT_BOX_W,
+    ToolbarHit,
 };
 
 const WM_TRAY: u32 = WM_USER + 10;
@@ -58,6 +62,7 @@ const WM_PROBE_DONE: u32 = WM_USER + 12;
 const WM_TRANSLATE_DONE: u32 = WM_USER + 13;
 const WM_HASH_DONE: u32 = WM_USER + 14;
 const WM_SEARCH_DONE: u32 = WM_USER + 18;
+const WM_ICON_DONE: u32 = WM_USER + 19;
 const WM_DROPFILES: u32 = 0x0233;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -65,6 +70,8 @@ const TIMER_CARET: usize = 1;
 const TIMER_POSITION: usize = 2;
 const TIMER_TOAST: usize = 3;
 const TIMER_SEARCH: usize = 4;
+const TIMER_INDEX_UNLOAD: usize = 5;
+const INDEX_IDLE_UNLOAD_MS: u32 = 30_000;
 const SEARCH_DEBOUNCE_MS: u32 = 250;
 
 const HOTKEY_FOCUS: i32 = 1;
@@ -75,6 +82,8 @@ const MENU_RELOAD_RULES: usize = 102;
 const MENU_REBUILD_INDEX: usize = 103;
 const MENU_OPEN_CONFIG: usize = 104;
 const MENU_QUIT: usize = 105;
+const MENU_AUTOSTART: usize = 106;
+const MENU_CHECK_UPDATE: usize = 107;
 
 const WM_INITMENUPOPUP: u32 = 0x0117;
 const WM_DRAWITEM: u32 = 0x002B;
@@ -93,11 +102,58 @@ pub fn trim_memory() {
     }
 }
 
-fn default_input_mode(m: DefaultMode) -> InputMode {
-    match m {
-        DefaultMode::Auto => InputMode::Auto,
-        DefaultMode::File => InputMode::File,
-        DefaultMode::Web => InputMode::Web,
+fn parse_hotkey(spec: &str) -> Option<(u32, u32)> {
+    let mut mods = MOD_NOREPEAT;
+    let mut vk: Option<u32> = None;
+    for part in spec.split('+').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let up = part.to_ascii_uppercase();
+        match up.as_str() {
+            "ALT" => mods |= MOD_ALT,
+            "CTRL" | "CONTROL" => mods |= MOD_CONTROL,
+            "SHIFT" => mods |= MOD_SHIFT,
+            "WIN" | "SUPER" | "META" => mods |= MOD_WIN,
+            "SPACE" => vk = Some(VK_SPACE as u32),
+            "TAB" => vk = Some(VK_TAB as u32),
+            "ENTER" | "RETURN" => vk = Some(VK_RETURN as u32),
+            "ESC" | "ESCAPE" => vk = Some(VK_ESCAPE as u32),
+            "UP" => vk = Some(VK_UP as u32),
+            "DOWN" => vk = Some(VK_DOWN as u32),
+            "LEFT" => vk = Some(VK_LEFT as u32),
+            "RIGHT" => vk = Some(VK_RIGHT as u32),
+            "HOME" => vk = Some(VK_HOME as u32),
+            "END" => vk = Some(VK_END as u32),
+            "BACK" | "BACKSPACE" => vk = Some(VK_BACK as u32),
+            "DEL" | "DELETE" => vk = Some(VK_DELETE as u32),
+            s if s.starts_with('F') => {
+                if let Ok(n) = s[1..].parse::<u32>() {
+                    if (1..=12).contains(&n) {
+                        vk = Some(0x6F + n); // VK_F1 = 0x70
+                    }
+                }
+            }
+            s if s.len() == 1 => {
+                let b = s.as_bytes()[0];
+                if b.is_ascii_alphanumeric() {
+                    vk = Some(u32::from(b));
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some((mods, vk?))
+}
+
+fn apply_global_hotkey(hwnd: HWND, enabled: bool, hotkey_text: &str) {
+    unsafe {
+        UnregisterHotKey(hwnd, HOTKEY_FOCUS);
+        if enabled {
+            let (mods, vk) =
+                parse_hotkey(hotkey_text).unwrap_or((MOD_ALT | MOD_NOREPEAT, VK_SPACE as u32));
+            let ok = RegisterHotKey(hwnd, HOTKEY_FOCUS, mods, vk);
+            if ok == 0 {
+                crate::log::warn(format!("全局热键注册失败（可能被其他程序占用）: {hotkey_text}"));
+            }
+        }
     }
 }
 
@@ -206,8 +262,10 @@ struct AppState {
     caret_on: bool,
     drop_visible: bool,
     query: String,
+    anchor: usize,
     cursor: usize,
-    select_all: bool,
+    dragging_text: bool,
+    bar_metrics: Rc<RefCell<BarTextMetrics>>,
     items: Vec<ResultItem>,
     selected: usize,
     scroll_offset: usize,
@@ -220,6 +278,8 @@ struct AppState {
     action_hover: Option<(usize, FileRowAction)>,
     native_menu_open: bool,
     icon_cache: ShellIconCache,
+    icon_tx: Sender<ShellIconMsg>,
+    icon_rx: Receiver<ShellIconMsg>,
 
     probe_badge: Option<ProbeBadge>,
     probe_tx: Sender<ProbeResult>,
@@ -234,6 +294,7 @@ struct AppState {
     search_tx: Sender<(u64, Vec<ResultItem>)>,
     search_rx: Receiver<(u64, Vec<ResultItem>)>,
     search_seq: u64,
+    search_pending: bool,
     base_items: Vec<ResultItem>,
     toast: Option<String>,
 
@@ -251,6 +312,14 @@ thread_local! {
 impl AppState {
     fn resolve_dark(&self) -> bool {
         match self.cfg.theme {
+            ThemeMode::Auto => is_system_dark(),
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+        }
+    }
+
+    fn resolve_bar_dark(&self) -> bool {
+        match self.cfg.bar_theme {
             ThemeMode::Auto => is_system_dark(),
             ThemeMode::Light => false,
             ThemeMode::Dark => true,
@@ -365,29 +434,90 @@ impl AppState {
         }
     }
 
+    #[inline]
+    fn sel_range(&self) -> (usize, usize) {
+        let len = self.query.chars().count();
+        let a = self.anchor.min(len);
+        let c = self.cursor.min(len);
+        (a.min(c), a.max(c))
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let (lo, hi) = self.sel_range();
+        if lo == hi {
+            return None;
+        }
+        Some(self.query.chars().skip(lo).take(hi - lo).collect())
+    }
+
+    fn is_word_char(ch: char) -> bool {
+        ch.is_alphanumeric() || ch == '_' || (!ch.is_ascii() && !ch.is_whitespace())
+    }
+
+    fn word_left_pos(chars: &[char], mut pos: usize) -> usize {
+        pos = pos.min(chars.len());
+        while pos > 0 && !Self::is_word_char(chars[pos - 1]) {
+            pos -= 1;
+        }
+        while pos > 0 && Self::is_word_char(chars[pos - 1]) {
+            pos -= 1;
+        }
+        pos
+    }
+
+    fn word_right_pos(chars: &[char], mut pos: usize) -> usize {
+        pos = pos.min(chars.len());
+        while pos < chars.len() && Self::is_word_char(chars[pos]) {
+            pos += 1;
+        }
+        while pos < chars.len() && !Self::is_word_char(chars[pos]) {
+            pos += 1;
+        }
+        pos
+    }
+
+    fn word_bounds_at(chars: &[char], pos: usize) -> (usize, usize) {
+        if chars.is_empty() {
+            return (0, 0);
+        }
+        let idx = pos.min(chars.len() - 1);
+        let target_word = Self::is_word_char(chars[idx]);
+        let mut lo = idx;
+        while lo > 0 && Self::is_word_char(chars[lo - 1]) == target_word {
+            lo -= 1;
+        }
+        let mut hi = idx + 1;
+        while hi < chars.len() && Self::is_word_char(chars[hi]) == target_word {
+            hi += 1;
+        }
+        (lo, hi)
+    }
+
+    fn replace_selection(&mut self, replacement: &str) {
+        let mut chars: Vec<char> = self.query.chars().collect();
+        let (lo, hi) = (
+            self.anchor.min(self.cursor).min(chars.len()),
+            self.anchor.max(self.cursor).min(chars.len()),
+        );
+        let insert_chars: Vec<char> = replacement.chars().collect();
+        let added = insert_chars.len();
+        chars.splice(lo..hi, insert_chars);
+        self.query = chars.into_iter().collect();
+        self.cursor = lo + added;
+        self.anchor = self.cursor;
+    }
+
     fn insert_text_at_cursor(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
-        if self.select_all {
-            self.query.clear();
-            self.cursor = 0;
-            self.select_all = false;
-        }
-        let mut chars: Vec<char> = self.query.chars().collect();
-        let pos = self.cursor.min(chars.len());
-        let insert_chars: Vec<char> = text.chars().collect();
-        let added = insert_chars.len();
-        chars.splice(pos..pos, insert_chars);
-        self.query = chars.into_iter().collect();
-        self.cursor = pos + added;
+        self.replace_selection(text);
     }
 
     fn delete_char_before(&mut self) -> bool {
-        if self.select_all {
-            self.query.clear();
-            self.cursor = 0;
-            self.select_all = false;
+        let (lo, hi) = self.sel_range();
+        if lo != hi {
+            self.replace_selection("");
             return true;
         }
         if self.cursor == 0 {
@@ -399,22 +529,58 @@ impl AppState {
             chars.remove(pos - 1);
             self.query = chars.into_iter().collect();
             self.cursor = pos - 1;
+            self.anchor = self.cursor;
+            return true;
+        }
+        false
+    }
+
+    fn delete_word_before(&mut self) -> bool {
+        let (lo, hi) = self.sel_range();
+        if lo != hi {
+            self.replace_selection("");
+            return true;
+        }
+        if self.cursor == 0 {
+            return false;
+        }
+        let chars: Vec<char> = self.query.chars().collect();
+        let target = Self::word_left_pos(&chars, self.cursor);
+        if target < self.cursor {
+            self.anchor = target;
+            self.replace_selection("");
             return true;
         }
         false
     }
 
     fn delete_char_after(&mut self) -> bool {
-        if self.select_all {
-            self.query.clear();
-            self.cursor = 0;
-            self.select_all = false;
+        let (lo, hi) = self.sel_range();
+        if lo != hi {
+            self.replace_selection("");
             return true;
         }
         let mut chars: Vec<char> = self.query.chars().collect();
         if self.cursor < chars.len() {
             chars.remove(self.cursor);
             self.query = chars.into_iter().collect();
+            self.anchor = self.cursor;
+            return true;
+        }
+        false
+    }
+
+    fn delete_word_after(&mut self) -> bool {
+        let (lo, hi) = self.sel_range();
+        if lo != hi {
+            self.replace_selection("");
+            return true;
+        }
+        let chars: Vec<char> = self.query.chars().collect();
+        let target = Self::word_right_pos(&chars, self.cursor);
+        if target > self.cursor {
+            self.anchor = target;
+            self.replace_selection("");
             return true;
         }
         false
@@ -423,9 +589,17 @@ impl AppState {
     fn open_cpui_context_menu(&mut self) {
         self.mode_menu_open = false;
         self.context_menu_open = true;
+        self.active_menu = ActiveToolbarMenu::None;
+        self.toolbar_hover = None;
+        self.action_hover = None;
+        self.drop_hovered = None;
+        self.scroll_offset = 0;
         self.focused = true;
         self.selected = 0;
         self.drop_visible = true;
+        if let Some(r) = self.compute_bar_rect() {
+            self.last_bar_rect = r;
+        }
         unsafe {
             SetForegroundWindow(self.bar_hwnd);
         }
@@ -560,6 +734,7 @@ impl AppState {
             // 后台线程执行文件索引检索（避免正则或大盘扫描阻塞 UI 线程）
             self.search_seq = self.search_seq.wrapping_add(1);
             let seq = self.search_seq;
+            self.search_pending = true;
             self.base_items = items.clone();
             let idx = self.index.clone();
             let q_owned = q.to_string();
@@ -571,7 +746,13 @@ impl AppState {
             let tx = self.search_tx.clone();
             let hwnd = self.bar_hwnd as isize;
             std::thread::spawn(move || {
+                let t0 = std::time::Instant::now();
                 let files = idx.search_filtered(&q_owned, cat, szf, tmf, sort, limit);
+                let elapsed_ms = t0.elapsed().as_millis();
+                crate::log::info(format!(
+                    "文件搜索: q={q_owned:?} -> {} 条 ({elapsed_ms}ms)",
+                    files.len()
+                ));
                 let mut rows = Vec::with_capacity(files.len());
                 for f in files {
                     let full_path =
@@ -603,6 +784,7 @@ impl AppState {
             });
         } else {
             self.search_seq = self.search_seq.wrapping_add(1);
+            self.search_pending = false;
             self.base_items.clear();
         }
 
@@ -651,37 +833,8 @@ impl AppState {
             self.tr_results.clear();
         }
 
-        if self.mode == InputMode::Auto && items.is_empty() && !q.is_empty() {
-            items.push(ResultItem {
-                title: format!("百度搜索 {q}"),
-                subtitle: String::new(),
-                badge: "BD".to_string(),
-                is_file: false,
-                action: ActionKind::Url {
-                    url: format!("https://www.baidu.com/s?wd={q}"),
-                },
-                alt_action: None, file_meta: None,
-            });
-            items.push(ResultItem {
-                title: format!("Bing 搜索 {q}"),
-                subtitle: String::new(),
-                badge: "BING".to_string(),
-                is_file: false,
-                action: ActionKind::Url {
-                    url: format!("https://www.bing.com/search?q={q}"),
-                },
-                alt_action: None, file_meta: None,
-            });
-            items.push(ResultItem {
-                title: format!("GitHub 搜索 {q}"),
-                subtitle: String::new(),
-                badge: "GH".to_string(),
-                is_file: false,
-                action: ActionKind::Url {
-                    url: format!("https://github.com/search?q={q}"),
-                },
-                alt_action: None, file_meta: None,
-            });
+        if self.mode == InputMode::Auto && items.is_empty() && !q.is_empty() && !self.search_pending {
+            items.extend(web_fallback_items(q));
         }
 
         self.items = items;
@@ -727,8 +880,16 @@ impl AppState {
 
     fn toggle_mode_menu(&mut self) {
         self.context_menu_open = false;
+        self.active_menu = ActiveToolbarMenu::None;
+        self.toolbar_hover = None;
+        self.action_hover = None;
+        self.drop_hovered = None;
+        self.scroll_offset = 0;
         self.mode_menu_open = !self.mode_menu_open;
         if self.mode_menu_open {
+            if let Some(r) = self.compute_bar_rect() {
+                self.last_bar_rect = r;
+            }
             self.mode_options = self.rules.mode_options();
             self.selected = self
                 .mode_options
@@ -792,10 +953,11 @@ impl AppState {
 
         let mode_label = self.mode.short_label(self.rules.rules()).to_string();
         let placeholder = self.mode.placeholder().to_string();
+        let bar_dark = self.resolve_bar_dark();
         let mut frame = BarFrameApp {
             width: lw,
             height: lh,
-            dark: self.dark,
+            dark: bar_dark,
             focused: self.focused,
             hovered: self.bar_hovered,
             select_hovered: self.select_hovered,
@@ -803,10 +965,13 @@ impl AppState {
             mode_label,
             placeholder,
             query: self.query.clone(),
+            anchor: self.anchor,
             cursor: self.cursor,
-            select_all: self.select_all,
             caret_on: self.caret_on,
+            bar_opacity: self.cfg.bar_opacity,
+            bar_border_color: crate::theme::parse_hex_rgb(&self.cfg.bar_border_color),
             badge: self.probe_badge.clone(),
+            metrics: self.bar_metrics.clone(),
         };
 
         if self.bar_off.is_none() {
@@ -821,10 +986,10 @@ impl AppState {
                 *off = new_off;
             }
         }
-        self.bar_ctx.set_theme(make_theme(self.dark));
+        self.bar_ctx.set_theme(make_theme(bar_dark));
         self.bar_ctx.frame(off, &mut frame);
 
-        if let Some(surface) = &self.bar_surface {
+        if let Some(surface) = &mut self.bar_surface {
             surface.present(off);
         }
     }
@@ -836,7 +1001,14 @@ impl AppState {
         for (i, item) in self.items.iter().enumerate() {
             if i >= self.scroll_offset && i < vis_end {
                 if let Some(meta) = &item.file_meta {
-                    row_icons.push(self.icon_cache.get(&meta.path, meta.is_dir));
+                    set_diag_stage(format!("render:icon:{}", meta.path));
+                    row_icons.push(self.icon_cache.get(
+                        &meta.path,
+                        meta.is_dir,
+                        &self.icon_tx,
+                        self.bar_hwnd as isize,
+                        WM_ICON_DONE,
+                    ));
                     continue;
                 }
             }
@@ -867,7 +1039,7 @@ impl AppState {
     }
 
     fn reposition_dropdown(&mut self) {
-        let show_footer = !(self.mode_menu_open || self.context_menu_open);
+        let show_footer = self.should_show_file_toolbar();
         let show_toolbar = self.should_show_file_toolbar();
         let lw = self.current_drop_width();
         let lh = DropdownFrameApp::desired_height(
@@ -885,19 +1057,34 @@ impl AppState {
         let ph = (lh * self.dpi_scale).round() as i32;
 
         let br = self.last_bar_rect;
-        let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let gap = (6.0 * self.dpi_scale).round() as i32;
+        // 基于输入框所在显示器工作区钳制 X，兼容多屏与 125%/150% DPI
+        let (mon_left, mon_right) = unsafe {
+            let pt = POINT {
+                x: (br.left + br.right) / 2,
+                y: (br.top + br.bottom) / 2,
+            };
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                (mi.rcMonitor.left, mi.rcMonitor.right)
+            } else {
+                (0, GetSystemMetrics(SM_CXSCREEN))
+            }
+        };
         let x = if self.mode_menu_open {
             // 模式菜单紧贴左侧 Select 框左缘弹出
-            br.left.clamp(8, (sw - pw - 8).max(8))
+            br.left.clamp(mon_left + 8, (mon_right - pw - 8).max(mon_left + 8))
         } else {
             match self.cfg.side {
-                DockSide::Right => (br.right - pw).clamp(8, (sw - pw - 8).max(8)),
-                DockSide::Left => br.left.clamp(8, (sw - pw - 8).max(8)),
+                DockSide::Right => (br.right - pw).clamp(mon_left + 8, (mon_right - pw - 8).max(mon_left + 8)),
+                DockSide::Left => br.left.clamp(mon_left + 8, (mon_right - pw - 8).max(mon_left + 8)),
             }
         };
         let y = (br.top - ph - gap).max(8);
 
+        set_diag_stage("reposition:SetWindowPos".to_string());
         unsafe {
             SetWindowPos(
                 self.drop_hwnd,
@@ -909,10 +1096,120 @@ impl AppState {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
+        set_diag_stage("reposition:surface.resize".to_string());
         if let Some(s) = &mut self.drop_surface {
             s.resize(pw as u32, ph as u32);
         }
         self.render_dropdown();
+    }
+
+    fn start_qr_file_decode(&mut self, paths: Vec<String>) {
+        self.items = vec![ResultItem {
+            title: format!("正在识别 {} 张图片中的二维码...", paths.len()),
+            subtitle: String::new(),
+            badge: "QR".to_string(),
+            is_file: false,
+            action: ActionKind::Copy { text: String::new() },
+            alt_action: None,
+            file_meta: None,
+        }];
+        self.reposition_dropdown();
+        let tx = self.hash_tx.clone();
+        let hwnd = self.bar_hwnd as isize;
+        std::thread::spawn(move || {
+            let mut rows = Vec::new();
+            for path_str in paths {
+                let p = std::path::Path::new(&path_str);
+                if !crate::tools::is_image_file(p) {
+                    continue;
+                }
+                let fname = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&path_str)
+                    .to_string();
+                push_qr_decode_rows(&mut rows, &fname, crate::tools::decode_qr_file(p));
+            }
+            let _ = tx.send(rows);
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_HASH_DONE, 0, 0);
+            }
+        });
+    }
+
+    fn start_qr_image_decode(&mut self, img: ClipboardImage) {
+        self.items = vec![ResultItem {
+            title: "正在识别剪贴板图片中的二维码...".to_string(),
+            subtitle: String::new(),
+            badge: "QR".to_string(),
+            is_file: false,
+            action: ActionKind::Copy { text: String::new() },
+            alt_action: None,
+            file_meta: None,
+        }];
+        self.reposition_dropdown();
+        let tx = self.hash_tx.clone();
+        let hwnd = self.bar_hwnd as isize;
+        std::thread::spawn(move || {
+            let res = match img {
+                ClipboardImage::Encoded(bytes) => crate::tools::decode_qr_encoded_bytes(&bytes),
+                ClipboardImage::Dib(dib) => crate::tools::decode_qr_dib(&dib),
+            };
+            let mut rows = Vec::new();
+            push_qr_decode_rows(&mut rows, "剪贴板图片", res);
+            let _ = tx.send(rows);
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_HASH_DONE, 0, 0);
+            }
+        });
+    }
+
+    fn show_pasted_files(&mut self, paths: Vec<String>) {
+        let mut rows = Vec::with_capacity(paths.len());
+        for path_str in paths {
+            let p = std::path::Path::new(&path_str);
+            let meta = std::fs::metadata(p).ok();
+            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            let size = meta.as_ref().and_then(|m| if is_dir { None } else { Some(m.len()) });
+            let mtime = meta.as_ref().and_then(|m| {
+                m.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+            });
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&path_str)
+                .to_string();
+            let dir = p
+                .parent()
+                .map(|d| d.to_string_lossy().to_string())
+                .unwrap_or_default();
+            rows.push(ResultItem {
+                title: name,
+                subtitle: dir,
+                badge: if is_dir { "DIR" } else { "FILE" }.to_string(),
+                is_file: true,
+                action: ActionKind::OpenFile {
+                    path: path_str.clone(),
+                },
+                alt_action: Some(ActionKind::RevealFile {
+                    path: path_str.clone(),
+                }),
+                file_meta: Some(FileMeta {
+                    path: path_str,
+                    is_dir,
+                    size,
+                    mtime,
+                }),
+            });
+        }
+        self.items = rows;
+        self.selected = 0;
+        self.scroll_offset = 0;
+        self.drop_visible = true;
+        self.reposition_dropdown();
     }
 
     fn ensure_selected_visible(&mut self) {
@@ -930,7 +1227,7 @@ impl AppState {
     }
 
     fn render_dropdown(&mut self) {
-        let show_footer = !(self.mode_menu_open || self.context_menu_open);
+        let show_footer = self.should_show_file_toolbar();
         let show_toolbar = self.should_show_file_toolbar();
         let lw = self.current_drop_width();
         let lh = DropdownFrameApp::desired_height(
@@ -956,17 +1253,21 @@ impl AppState {
             return;
         };
         let snap_size = off.snapshot();
+        set_diag_stage("render:offscreen_resize".to_string());
         if snap_size.width != pw || snap_size.height != ph {
             if let Ok(new_off) = Offscreen::new_transparent(lw, lh, self.dpi_scale) {
                 *off = new_off;
             }
         }
+        set_diag_stage("render:cpui_frame".to_string());
         self.drop_ctx.set_theme(make_theme(self.dark));
         self.drop_ctx.frame(off, &mut frame);
 
-        if let Some(surface) = &self.drop_surface {
+        set_diag_stage("render:surface.present".to_string());
+        if let Some(surface) = &mut self.drop_surface {
             surface.present(off);
         }
+        set_diag_stage("idle".to_string());
     }
 
     fn show_focus(&mut self) {
@@ -995,12 +1296,21 @@ impl AppState {
             );
             SetForegroundWindow(self.bar_hwnd);
             SetTimer(self.bar_hwnd, TIMER_CARET, 520, None);
+            KillTimer(self.bar_hwnd, TIMER_INDEX_UNLOAD);
         }
         self.render_bar();
-        // 空输入框点击时只聚焦，不弹菜单框；有输入内容时才展开结果面板
+        // 有输入内容时展开结果面板；空输入框按 expand_on_focus 决定是否自动展开模式选项
         if !self.query.trim().is_empty() {
             self.drop_visible = true;
             self.refresh_results();
+            self.reposition_dropdown();
+        } else if self.cfg.expand_on_focus && !self.context_menu_open {
+            self.mode_menu_open = true;
+            self.drop_visible = true;
+            self.selected = 0;
+            self.scroll_offset = 0;
+            self.refresh_results();
+            self.render_bar();
             self.reposition_dropdown();
         } else {
             self.drop_visible = false;
@@ -1031,11 +1341,13 @@ impl AppState {
         self.file_category = FileCategory::All;
         self.file_size_filter = FileSizeFilter::Any;
         self.file_time_filter = FileTimeFilter::Any;
-        self.select_all = false;
+        self.anchor = self.cursor;
+        self.dragging_text = false;
         self.drop_visible = false;
         self.drop_hovered = None;
         unsafe {
             KillTimer(self.bar_hwnd, TIMER_CARET);
+            SetTimer(self.bar_hwnd, TIMER_INDEX_UNLOAD, INDEX_IDLE_UNLOAD_MS, None);
             ShowWindow(self.drop_hwnd, SW_HIDE);
             // 失焦后仍保持输入框在任务栏之上可见，不随其他窗口点击而消失
             SetWindowPos(
@@ -1093,6 +1405,7 @@ impl AppState {
                 self.hide_focus();
             }
             ActionKind::Exec { ref command } if command == "__quit__" => {
+                crate::settings::close_settings_window();
                 remove_tray_icon(self.bar_hwnd);
                 std::process::exit(0);
             }
@@ -1165,7 +1478,17 @@ impl AppState {
                 let dir = data_dir();
                 crate::actions::shell_open(&dir.to_string_lossy());
             }
+            MENU_AUTOSTART => {
+                let next = !crate::actions::is_autostart_enabled();
+                if let Err(e) = crate::actions::set_autostart_enabled(next) {
+                    crate::log::warn(format!("切换开机自启失败: {e}"));
+                }
+            }
+            MENU_CHECK_UPDATE => {
+                crate::actions::check_update_with_dialog();
+            }
             MENU_QUIT => {
+                crate::settings::close_settings_window();
                 remove_tray_icon(self.bar_hwnd);
                 std::process::exit(0);
             }
@@ -1189,7 +1512,10 @@ fn add_tray_icon(hwnd: HWND) {
         } else {
             LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
         };
-        let tip = wide("OneInput · 任务栏万能输入框 (Alt+Space)");
+        let tip = wide(&format!(
+            "OneInput v{} · 任务栏万能输入框 (Alt+Space)",
+            env!("CARGO_PKG_VERSION")
+        ));
         let len = tip.len().min(nid.szTip.len());
         nid.szTip[..len].copy_from_slice(&tip[..len]);
         Shell_NotifyIconW(NIM_ADD, &nid);
@@ -1222,12 +1548,22 @@ fn open_context_menu_safe() {
             DockSide::Right => "切换到任务栏左侧",
             DockSide::Left => "切换到任务栏右侧",
         };
+        let autostart_flags = MF_STRING
+            | if crate::actions::is_autostart_enabled() {
+                0x0008 // MF_CHECKED
+            } else {
+                0
+            };
         AppendMenuW(menu, MF_STRING, MENU_SETTINGS, wide("设置...").as_ptr());
         AppendMenuW(menu, MF_STRING, MENU_TOGGLE_SIDE, wide(side_label).as_ptr());
+        AppendMenuW(menu, autostart_flags, MENU_AUTOSTART, wide("开机自启").as_ptr());
         AppendMenuW(menu, MF_STRING, MENU_RELOAD_RULES, wide("重载自定义规则").as_ptr());
         AppendMenuW(menu, MF_STRING, MENU_REBUILD_INDEX, wide("重建文件索引").as_ptr());
+        AppendMenuW(menu, MF_STRING, MENU_CHECK_UPDATE, wide("检查更新").as_ptr());
         AppendMenuW(menu, MF_STRING, MENU_OPEN_CONFIG, wide("打开数据目录 (data)").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        let ver_label = format!("OneInput v{}", env!("CARGO_PKG_VERSION"));
+        AppendMenuW(menu, MF_STRING | 0x0001, 0, wide(&ver_label).as_ptr()); // MF_GRAYED
         AppendMenuW(menu, MF_STRING, MENU_QUIT, wide("退出 OneInput").as_ptr());
 
         let mut pt: POINT = std::mem::zeroed();
@@ -1329,9 +1665,11 @@ unsafe extern "system" fn bar_wnd_proc(
                     st.context_menu_open = false;
                     st.toggle_mode_menu();
                 } else if !st.query.is_empty() && mx >= (st.cfg.width - CLEAR_BTN_W) {
+                    st.cancel_search();
                     st.query.clear();
                     st.cursor = 0;
-                    st.select_all = false;
+                    st.anchor = 0;
+                    st.dragging_text = false;
                     st.file_category = FileCategory::All;
                     st.file_size_filter = FileSizeFilter::Any;
                     st.file_time_filter = FileTimeFilter::Any;
@@ -1347,9 +1685,45 @@ unsafe extern "system" fn bar_wnd_proc(
                 } else {
                     st.mode_menu_open = false;
                     st.context_menu_open = false;
-                    st.cursor = st.query.chars().count();
-                    st.select_all = false;
+                    let total = st.query.chars().count();
+                    let hit = st.bar_metrics.borrow().hit_cursor(mx, total);
+                    let shift = unsafe { GetKeyState(VK_SHIFT as i32) < 0 };
+                    st.cursor = hit;
+                    if !shift {
+                        st.anchor = hit;
+                    }
+                    st.dragging_text = true;
+                    unsafe { SetCapture(hwnd) };
                     st.show_focus();
+                }
+            });
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            with_state(|st| {
+                let mut pt: POINT = unsafe { std::mem::zeroed() };
+                unsafe {
+                    GetCursorPos(&mut pt);
+                    ScreenToClient(hwnd, &mut pt);
+                }
+                let mx = pt.x as f32 / st.dpi_scale;
+                if mx > SELECT_BOX_W && (st.query.is_empty() || mx < (st.cfg.width - CLEAR_BTN_W)) {
+                    let chars: Vec<char> = st.query.chars().collect();
+                    let hit = st.bar_metrics.borrow().hit_cursor(mx, chars.len());
+                    let (lo, hi) = AppState::word_bounds_at(&chars, hit);
+                    st.anchor = lo;
+                    st.cursor = hi;
+                    st.caret_on = true;
+                    st.render_bar();
+                }
+            });
+            0
+        }
+        WM_LBUTTONUP => {
+            with_state(|st| {
+                if st.dragging_text {
+                    st.dragging_text = false;
+                    unsafe { ReleaseCapture() };
                 }
             });
             0
@@ -1366,6 +1740,16 @@ unsafe extern "system" fn bar_wnd_proc(
                     ScreenToClient(hwnd, &mut pt);
                 }
                 let mx = pt.x as f32 / st.dpi_scale;
+                if st.dragging_text {
+                    let total = st.query.chars().count();
+                    let hit = st.bar_metrics.borrow().hit_cursor(mx, total);
+                    if hit != st.cursor {
+                        st.cursor = hit;
+                        st.caret_on = true;
+                        st.render_bar();
+                    }
+                    return;
+                }
                 let over_sel = mx <= SELECT_BOX_W;
                 if !st.bar_hovered || st.select_hovered != over_sel {
                     st.bar_hovered = true;
@@ -1446,43 +1830,78 @@ unsafe extern "system" fn bar_wnd_proc(
                     return;
                 }
                 let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) < 0 };
+                let shift = unsafe { GetKeyState(VK_SHIFT as i32) < 0 };
                 match vk {
                     0x41 if ctrl => {
                         // Ctrl+A 全选
                         if !st.query.is_empty() {
-                            st.select_all = true;
+                            st.anchor = 0;
+                            st.cursor = st.query.chars().count();
                             st.caret_on = true;
                             st.render_bar();
                         }
                     }
                     0x43 if ctrl => {
-                        // Ctrl+C 复制
-                        if !st.query.is_empty() {
+                        // Ctrl+C 优先复制选中文本，无选区时复制全部
+                        if let Some(sel) = st.selected_text() {
+                            crate::actions::copy_to_clipboard(hwnd, &sel);
+                        } else if !st.query.is_empty() {
                             crate::actions::copy_to_clipboard(hwnd, &st.query);
                         }
                     }
                     0x58 if ctrl => {
-                        // Ctrl+X 剪切
-                        if !st.query.is_empty() {
-                            crate::actions::copy_to_clipboard(hwnd, &st.query);
-                            st.query.clear();
-                            st.cursor = 0;
-                            st.select_all = false;
-                            st.file_category = FileCategory::All;
-                            st.file_size_filter = FileSizeFilter::Any;
-                            st.file_time_filter = FileTimeFilter::Any;
-                            st.active_menu = ActiveToolbarMenu::None;
-                            st.scroll_offset = 0;
-                            st.drop_visible = false;
-                            unsafe { ShowWindow(st.drop_hwnd, SW_HIDE) };
+                        // Ctrl+X 优先剪切选中文本，无选区时剪切全部
+                        let had_sel = st.selected_text().is_some();
+                        let text = st.selected_text().unwrap_or_else(|| st.query.clone());
+                        if !text.is_empty() {
+                            crate::actions::copy_to_clipboard(hwnd, &text);
+                            if had_sel {
+                                st.replace_selection("");
+                            } else {
+                                st.query.clear();
+                                st.cursor = 0;
+                                st.anchor = 0;
+                            }
+                            if st.query.trim().is_empty() {
+                                st.cancel_search();
+                                st.file_category = FileCategory::All;
+                                st.file_size_filter = FileSizeFilter::Any;
+                                st.file_time_filter = FileTimeFilter::Any;
+                                st.active_menu = ActiveToolbarMenu::None;
+                                st.scroll_offset = 0;
+                                st.drop_visible = false;
+                                unsafe { ShowWindow(st.drop_hwnd, SW_HIDE) };
+                            } else {
+                                st.schedule_search();
+                            }
                             st.render_bar();
                         }
                     }
                     0x56 if ctrl => {
-                        // Ctrl+V 粘贴
+                        // Ctrl+V 粘贴：二维码模式优先识别文件/截图/网页图片，文件模式优先展示复制的文件
+                        st.mode_menu_open = false;
+                        st.context_menu_open = false;
+                        if st.mode == InputMode::Qr {
+                            let files = read_clipboard_files(hwnd);
+                            if files
+                                .iter()
+                                .any(|p| crate::tools::is_image_file(std::path::Path::new(p)))
+                            {
+                                st.start_qr_file_decode(files);
+                                return;
+                            }
+                            if let Some(img) = read_clipboard_image(hwnd) {
+                                st.start_qr_image_decode(img);
+                                return;
+                            }
+                        } else if st.mode == InputMode::File {
+                            let files = read_clipboard_files(hwnd);
+                            if !files.is_empty() {
+                                st.show_pasted_files(files);
+                                return;
+                            }
+                        }
                         if let Some(text) = read_clipboard_text(hwnd) {
-                            st.mode_menu_open = false;
-                            st.context_menu_open = false;
                             st.insert_text_at_cursor(&text);
                             st.selected = 0;
                             st.caret_on = true;
@@ -1491,42 +1910,75 @@ unsafe extern "system" fn bar_wnd_proc(
                         }
                     }
                     VK_LEFT => {
-                        if st.select_all {
-                            st.cursor = 0;
-                            st.select_all = false;
+                        let chars: Vec<char> = st.query.chars().collect();
+                        let (lo, hi) = st.sel_range();
+                        if ctrl {
+                            st.cursor = AppState::word_left_pos(&chars, st.cursor);
+                            if !shift {
+                                st.anchor = st.cursor;
+                            }
+                        } else if shift {
+                            if st.cursor > 0 {
+                                st.cursor -= 1;
+                            }
+                        } else if lo != hi {
+                            st.cursor = lo;
+                            st.anchor = lo;
                         } else if st.cursor > 0 {
                             st.cursor -= 1;
+                            st.anchor = st.cursor;
                         }
                         st.caret_on = true;
                         st.render_bar();
                     }
                     VK_RIGHT => {
-                        let len = st.query.chars().count();
-                        if st.select_all {
-                            st.cursor = len;
-                            st.select_all = false;
+                        let chars: Vec<char> = st.query.chars().collect();
+                        let len = chars.len();
+                        let (lo, hi) = st.sel_range();
+                        if ctrl {
+                            st.cursor = AppState::word_right_pos(&chars, st.cursor);
+                            if !shift {
+                                st.anchor = st.cursor;
+                            }
+                        } else if shift {
+                            if st.cursor < len {
+                                st.cursor += 1;
+                            }
+                        } else if lo != hi {
+                            st.cursor = hi;
+                            st.anchor = hi;
                         } else if st.cursor < len {
                             st.cursor += 1;
+                            st.anchor = st.cursor;
                         }
                         st.caret_on = true;
                         st.render_bar();
                     }
                     VK_HOME => {
                         st.cursor = 0;
-                        st.select_all = false;
+                        if !shift {
+                            st.anchor = 0;
+                        }
                         st.caret_on = true;
                         st.render_bar();
                     }
                     VK_END => {
                         st.cursor = st.query.chars().count();
-                        st.select_all = false;
+                        if !shift {
+                            st.anchor = st.cursor;
+                        }
                         st.caret_on = true;
                         st.render_bar();
                     }
                     VK_DELETE => {
                         st.mode_menu_open = false;
                         st.context_menu_open = false;
-                        if st.delete_char_after() {
+                        let deleted = if ctrl {
+                            st.delete_word_after()
+                        } else {
+                            st.delete_char_after()
+                        };
+                        if deleted {
                             st.selected = 0;
                             st.caret_on = true;
                             st.render_bar();
@@ -1561,9 +2013,10 @@ unsafe extern "system" fn bar_wnd_proc(
                                 unsafe { ShowWindow(st.drop_hwnd, SW_HIDE) };
                             }
                         } else if !st.query.is_empty() {
+                            st.cancel_search();
                             st.query.clear();
                             st.cursor = 0;
-                            st.select_all = false;
+                            st.anchor = 0;
                             st.file_category = FileCategory::All;
                             st.file_size_filter = FileSizeFilter::Any;
                             st.file_time_filter = FileTimeFilter::Any;
@@ -1572,8 +2025,8 @@ unsafe extern "system" fn bar_wnd_proc(
                             st.drop_visible = false;
                             unsafe { ShowWindow(st.drop_hwnd, SW_HIDE) };
                             st.render_bar();
-                        } else if st.mode != default_input_mode(st.cfg.default_mode) {
-                            st.mode = default_input_mode(st.cfg.default_mode);
+                        } else if st.mode != InputMode::Auto {
+                            st.mode = InputMode::Auto;
                             st.render_bar();
                         } else {
                             st.hide_focus();
@@ -1582,7 +2035,12 @@ unsafe extern "system" fn bar_wnd_proc(
                     VK_BACK => {
                         st.mode_menu_open = false;
                         st.context_menu_open = false;
-                        if st.delete_char_before() {
+                        let deleted = if ctrl {
+                            st.delete_word_before()
+                        } else {
+                            st.delete_char_before()
+                        };
+                        if deleted {
                             st.selected = 0;
                             st.caret_on = true;
                             st.render_bar();
@@ -1653,12 +2111,23 @@ unsafe extern "system" fn bar_wnd_proc(
                     if st.focused && !st.mode_menu_open && !st.context_menu_open {
                         if !st.query.trim().is_empty() {
                             st.refresh_results();
+                            if st.search_pending && st.items.is_empty() {
+                                // 等待后台文件搜索结果返回后再弹出，避免先闪小尺寸网页框再跳大尺寸文件框
+                                return;
+                            }
                             st.drop_visible = true;
                             st.reposition_dropdown();
                         } else {
                             st.drop_visible = false;
                             unsafe { ShowWindow(st.drop_hwnd, SW_HIDE) };
                         }
+                    }
+                }
+                TIMER_INDEX_UNLOAD => {
+                    unsafe { KillTimer(hwnd, TIMER_INDEX_UNLOAD) };
+                    if !st.focused && !st.drop_visible {
+                        st.index.unload_mmap();
+                        trim_memory();
                     }
                 }
                 _ => {}
@@ -1727,8 +2196,18 @@ unsafe extern "system" fn bar_wnd_proc(
                     {
                         return;
                     }
+                    st.search_pending = false;
                     let mut merged = st.base_items.clone();
                     merged.extend(file_rows);
+                    if merged.is_empty()
+                        && st.mode == InputMode::Auto
+                        && st.file_category == FileCategory::All
+                        && st.file_size_filter == FileSizeFilter::Any
+                        && st.file_time_filter == FileTimeFilter::Any
+                        && st.index.stats().total_entries > 0
+                    {
+                        merged.extend(web_fallback_items(st.query.trim()));
+                    }
                     st.items = merged;
                     if st.selected >= st.items.len() {
                         st.selected = 0;
@@ -1740,7 +2219,37 @@ unsafe extern "system" fn bar_wnd_proc(
                         st.scroll_offset = max_scroll;
                     }
                     st.drop_visible = true;
+                    let wd_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let wd_done_bg = wd_done.clone();
+                    let wd_q = st.query.clone();
+                    let wd_count = st.items.len();
+                    set_diag_stage("WM_SEARCH_DONE:enter".to_string());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(800));
+                        if !wd_done_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                            let stage = get_diag_stage();
+                            crate::log::warn(format!(
+                                "UI 线程卡死诊断 (>800ms): q={wd_q:?} items={wd_count} stage={stage:?}"
+                            ));
+                        }
+                    });
                     st.reposition_dropdown();
+                    wd_done.store(true, std::sync::atomic::Ordering::Relaxed);
+                    set_diag_stage("idle".to_string());
+                }
+            });
+            0
+        }
+        WM_ICON_DONE => {
+            with_state(|st| {
+                let mut updated = false;
+                while let Ok(msg) = st.icon_rx.try_recv() {
+                    if st.icon_cache.apply_loaded(msg) {
+                        updated = true;
+                    }
+                }
+                if updated && st.drop_visible {
+                    st.render_dropdown();
                 }
             });
             0
@@ -1767,6 +2276,17 @@ unsafe extern "system" fn bar_wnd_proc(
                     st.context_menu_open = false;
                     st.focused = true;
                     st.drop_visible = true;
+
+                    let is_qr_drop = st.mode == InputMode::Qr
+                        && paths
+                            .iter()
+                            .any(|p| crate::tools::is_image_file(std::path::Path::new(p)));
+
+                    if is_qr_drop {
+                        st.start_qr_file_decode(paths);
+                        return;
+                    }
+
                     st.items = vec![ResultItem {
                         title: format!("正在计算 {} 个文件的 MD5 / SHA-256...", paths.len()),
                         subtitle: String::new(),
@@ -1830,14 +2350,19 @@ unsafe extern "system" fn bar_wnd_proc(
         }
         crate::settings::WM_CONFIG_RELOAD => {
             with_state(|st| {
+                let old_arke = st.cfg.arke_data_dir.trim().to_string();
                 st.cfg = AppConfig::load();
                 st.dark = st.resolve_dark();
-                if st.query.trim().is_empty() {
-                    st.mode = default_input_mode(st.cfg.default_mode);
-                }
+                apply_global_hotkey(st.bar_hwnd, st.cfg.hotkey_alt_space, &st.cfg.hotkey_text);
                 st.last_bar_rect = unsafe { std::mem::zeroed() };
                 st.sync_position();
                 st.render_bar();
+                if old_arke != st.cfg.arke_data_dir.trim() {
+                    let hwnd = st.bar_hwnd as isize;
+                    st.index.ensure_loaded_or_build(st.cfg.clone(), move || unsafe {
+                        PostMessageW(hwnd as HWND, WM_INDEX_UPDATED, 0, 0);
+                    });
+                }
             });
             0
         }
@@ -1965,7 +2490,7 @@ unsafe extern "system" fn drop_wnd_proc(
                 }
                 let mx = pt.x as f32 / st.dpi_scale;
                 let my = pt.y as f32 / st.dpi_scale;
-                let show_footer = !(st.mode_menu_open || st.context_menu_open);
+                let show_footer = st.should_show_file_toolbar();
                 let show_toolbar = st.should_show_file_toolbar();
                 let lw = st.current_drop_width();
                 let lh = DropdownFrameApp::desired_height(
@@ -2045,7 +2570,7 @@ unsafe extern "system" fn drop_wnd_proc(
                 }
                 let mx = pt.x as f32 / st.dpi_scale;
                 let my = pt.y as f32 / st.dpi_scale;
-                let show_footer = !(st.mode_menu_open || st.context_menu_open);
+                let show_footer = st.should_show_file_toolbar();
                 let show_toolbar = st.should_show_file_toolbar();
                 let lw = st.current_drop_width();
                 let lh = DropdownFrameApp::desired_height(
@@ -2159,31 +2684,59 @@ unsafe extern "system" fn drop_wnd_proc(
                     return;
                 }
 
-                // 2) 文件行右侧 3 个操作图标点击
+                // 2) 行右侧操作图标点击（文件行 / 二维码识别结果行）
                 if let Some((idx, act)) = frame.hit_row_action(mx, my) {
-                    if let Some(meta) = st.items.get(idx).and_then(|it| it.file_meta.clone()) {
-                        match act {
-                            FileRowAction::OpenFolder => {
+                    match act {
+                        FileRowAction::CopyText => {
+                            if let Some(ActionKind::Copy { text }) =
+                                st.items.get(idx).map(|it| &it.action)
+                            {
+                                copy_to_clipboard(st.bar_hwnd, text);
+                                unsafe { SetForegroundWindow(st.bar_hwnd) };
+                            }
+                        }
+                        FileRowAction::OpenUrl => {
+                            if let Some(ActionKind::Url { url }) = st
+                                .items
+                                .get(idx)
+                                .and_then(|it| it.alt_action.clone())
+                            {
                                 let _ = execute_action(
-                                    &ActionKind::RevealFile { path: meta.path },
+                                    &ActionKind::Url { url },
                                     &st.cfg,
                                     st.bar_hwnd,
                                 );
                                 st.hide_focus();
                             }
-                            FileRowAction::CopyFile => {
-                                // 复制文件本身，保持弹窗打开且不弹 toast，确保焦点留在输入框以便点击外部关闭
-                                let _ = execute_action(
-                                    &ActionKind::CopyFile { path: meta.path },
-                                    &st.cfg,
-                                    st.bar_hwnd,
-                                );
-                                unsafe { SetForegroundWindow(st.bar_hwnd) };
-                            }
-                            FileRowAction::CopyPath => {
-                                // 复制文件路径，保持弹窗打开且不弹 toast，确保焦点留在输入框以便点击外部关闭
-                                copy_to_clipboard(st.bar_hwnd, &meta.path);
-                                unsafe { SetForegroundWindow(st.bar_hwnd) };
+                        }
+                        _ => {
+                            if let Some(meta) = st.items.get(idx).and_then(|it| it.file_meta.clone())
+                            {
+                                match act {
+                                    FileRowAction::OpenFolder => {
+                                        let _ = execute_action(
+                                            &ActionKind::RevealFile { path: meta.path },
+                                            &st.cfg,
+                                            st.bar_hwnd,
+                                        );
+                                        st.hide_focus();
+                                    }
+                                    FileRowAction::CopyFile => {
+                                        // 复制文件本身，保持弹窗打开且不弹 toast，确保焦点留在输入框以便点击外部关闭
+                                        let _ = execute_action(
+                                            &ActionKind::CopyFile { path: meta.path },
+                                            &st.cfg,
+                                            st.bar_hwnd,
+                                        );
+                                        unsafe { SetForegroundWindow(st.bar_hwnd) };
+                                    }
+                                    FileRowAction::CopyPath => {
+                                        // 复制文件路径，保持弹窗打开且不弹 toast，确保焦点留在输入框以便点击外部关闭
+                                        copy_to_clipboard(st.bar_hwnd, &meta.path);
+                                        unsafe { SetForegroundWindow(st.bar_hwnd) };
+                                    }
+                                    FileRowAction::CopyText | FileRowAction::OpenUrl => {}
+                                }
                             }
                         }
                     }
@@ -2209,7 +2762,7 @@ unsafe extern "system" fn drop_wnd_proc(
                 let mx = client_pt.x as f32 / st.dpi_scale;
                 let my = client_pt.y as f32 / st.dpi_scale;
 
-                let show_footer = !(st.mode_menu_open || st.context_menu_open);
+                let show_footer = st.should_show_file_toolbar();
                 let show_toolbar = st.should_show_file_toolbar();
                 let lw = st.current_drop_width();
                 let lh = DropdownFrameApp::desired_height(
@@ -2308,6 +2861,7 @@ pub fn run(cfg: AppConfig) {
 
         let bar_cls = wide("OneInputBarWnd");
         let wc_bar = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(bar_wnd_proc),
             hInstance: hinst,
             hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
@@ -2378,14 +2932,7 @@ pub fn run(cfg: AppConfig) {
             .map_err(|e| crate::log::warn(format!("drop DComp 初始化失败: {e}")))
             .ok();
 
-        if cfg.hotkey_alt_space {
-            RegisterHotKey(
-                bar_hwnd,
-                HOTKEY_FOCUS,
-                MOD_ALT | MOD_NOREPEAT,
-                VK_SPACE as u32,
-            );
-        }
+        apply_global_hotkey(bar_hwnd, cfg.hotkey_alt_space, &cfg.hotkey_text);
 
         let taskbar_created_msg = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         TASKBAR_CREATED_MSG.store(taskbar_created_msg, std::sync::atomic::Ordering::Relaxed);
@@ -2395,6 +2942,7 @@ pub fn run(cfg: AppConfig) {
         let (tr_tx, tr_rx) = channel();
         let (hash_tx, hash_rx) = channel();
         let (search_tx, search_rx) = channel();
+        let (icon_tx, icon_rx) = channel();
         DragAcceptFiles(bar_hwnd, 1);
         let dark = match cfg.theme {
             ThemeMode::Auto => is_system_dark(),
@@ -2406,7 +2954,6 @@ pub fn run(cfg: AppConfig) {
         let rules = RuleEngine::load();
         let mode_options = rules.mode_options();
 
-        let initial_mode = default_input_mode(cfg.default_mode);
         let state = AppState {
             cfg,
             rules,
@@ -2424,15 +2971,17 @@ pub fn run(cfg: AppConfig) {
             focused: false,
             bar_hovered: false,
             select_hovered: false,
-            mode: initial_mode,
+            mode: InputMode::Auto,
             mode_options,
             mode_menu_open: false,
             context_menu_open: false,
             caret_on: false,
             drop_visible: false,
             query: String::new(),
+            anchor: 0,
             cursor: 0,
-            select_all: false,
+            dragging_text: false,
+            bar_metrics: Rc::new(RefCell::new(BarTextMetrics::default())),
             items: Vec::new(),
             selected: 0,
             scroll_offset: 0,
@@ -2445,6 +2994,8 @@ pub fn run(cfg: AppConfig) {
             action_hover: None,
             native_menu_open: false,
             icon_cache: ShellIconCache::default(),
+            icon_tx,
+            icon_rx,
             probe_badge: None,
             probe_tx,
             probe_rx,
@@ -2458,6 +3009,7 @@ pub fn run(cfg: AppConfig) {
             search_tx,
             search_rx,
             search_seq: 0,
+            search_pending: false,
             base_items: Vec::new(),
             toast: None,
             last_bar_rect: std::mem::zeroed(),
@@ -2489,4 +3041,105 @@ pub fn run(cfg: AppConfig) {
             DispatchMessageW(&msg);
         }
     }
+}
+
+fn diag_stage_cell() -> &'static std::sync::Mutex<String> {
+    static CELL: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::sync::Mutex::new("idle".to_string()))
+}
+
+fn set_diag_stage(stage: String) {
+    if let Ok(mut g) = diag_stage_cell().lock() {
+        *g = stage;
+    }
+}
+
+fn get_diag_stage() -> String {
+    diag_stage_cell()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
+fn push_qr_decode_rows(rows: &mut Vec<ResultItem>, label: &str, res: Result<Vec<String>, String>) {
+    match res {
+        Ok(contents) if !contents.is_empty() => {
+            for text in contents {
+                let is_url = text.starts_with("http://") || text.starts_with("https://");
+                rows.push(ResultItem {
+                    title: text.clone(),
+                    subtitle: String::new(),
+                    badge: if is_url { "URL" } else { "QR" }.to_string(),
+                    is_file: false,
+                    action: ActionKind::Copy { text: text.clone() },
+                    alt_action: if is_url {
+                        Some(ActionKind::Url { url: text })
+                    } else {
+                        None
+                    },
+                    file_meta: None,
+                });
+            }
+        }
+        Ok(_) => {
+            rows.push(ResultItem {
+                title: "未识别到二维码".to_string(),
+                subtitle: label.to_string(),
+                badge: "QR".to_string(),
+                is_file: false,
+                action: ActionKind::Copy { text: String::new() },
+                alt_action: None,
+                file_meta: None,
+            });
+        }
+        Err(e) => {
+            rows.push(ResultItem {
+                title: format!("识别失败: {e}"),
+                subtitle: label.to_string(),
+                badge: "ERR".to_string(),
+                is_file: false,
+                action: ActionKind::Copy { text: e },
+                alt_action: None,
+                file_meta: None,
+            });
+        }
+    }
+}
+
+fn web_fallback_items(q: &str) -> Vec<ResultItem> {
+    vec![
+        ResultItem {
+            title: format!("百度搜索 {q}"),
+            subtitle: String::new(),
+            badge: "BD".to_string(),
+            is_file: false,
+            action: ActionKind::Url {
+                url: format!("https://www.baidu.com/s?wd={q}"),
+            },
+            alt_action: None,
+            file_meta: None,
+        },
+        ResultItem {
+            title: format!("Bing 搜索 {q}"),
+            subtitle: String::new(),
+            badge: "BING".to_string(),
+            is_file: false,
+            action: ActionKind::Url {
+                url: format!("https://www.bing.com/search?q={q}"),
+            },
+            alt_action: None,
+            file_meta: None,
+        },
+        ResultItem {
+            title: format!("GitHub 搜索 {q}"),
+            subtitle: String::new(),
+            badge: "GH".to_string(),
+            is_file: false,
+            action: ActionKind::Url {
+                url: format!("https://github.com/search?q={q}"),
+            },
+            alt_action: None,
+            file_meta: None,
+        },
+    ]
 }

@@ -778,8 +778,35 @@ impl ArkeIndexSet {
         };
 
         let mut all_hits = Vec::new();
-        for idx in &self.indexes {
-            let mut local = idx.search_one(
+        if self.indexes.len() >= 2 {
+            let per_idx_hits: Vec<Vec<ArkeHit>> = std::thread::scope(|s| {
+                let handles: Vec<_> = self
+                    .indexes
+                    .iter()
+                    .map(|idx| {
+                        let tokens_ref = &tokens;
+                        let re_ref = compiled_re.as_ref();
+                        s.spawn(move || {
+                            idx.search_one(
+                                tokens_ref,
+                                re_ref,
+                                need_mask,
+                                category,
+                                size_filter,
+                                min_mtime,
+                                sort,
+                                per_index_limit,
+                            )
+                        })
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+            for mut local in per_idx_hits {
+                all_hits.append(&mut local);
+            }
+        } else if let Some(idx) = self.indexes.first() {
+            all_hits = idx.search_one(
                 &tokens,
                 compiled_re.as_ref(),
                 need_mask,
@@ -789,7 +816,6 @@ impl ArkeIndexSet {
                 sort,
                 per_index_limit,
             );
-            all_hits.append(&mut local);
         }
 
         // 若索引缺少元数据列，回退对候选集实时读取 fs::metadata 并应用大小/时间过滤
@@ -854,36 +880,76 @@ impl ArkeIndex {
             return Err(format!("不支持的魔数: {:?}", String::from_utf8_lossy(magic)));
         }
 
-        // 读取 header 中动态 root 列表以定位 pool_start（兼容不同盘符数量）
+        // 读取 header 中动态 root 列表以定位 meta_off / pool_start（兼容不同盘符数量与 ARKEIDX8 / ARKEIDX9）
         let root_count = read_u32(data, 0x14)? as usize;
         let mut cur = 0x18usize;
-        for _ in 0..root_count {
+        let mut first_root: &[u8] = &[];
+        for ri in 0..root_count {
             let rlen = read_u32(data, cur)? as usize;
-            cur = cur
-                .checked_add(4 + rlen)
-                .ok_or("root 列表越界")?;
+            let rstart = cur + 4;
+            let rend = rstart.checked_add(rlen).ok_or("root 列表越界")?;
+            if rend > data.len() {
+                return Err("root 字符串越界".to_string());
+            }
+            if ri == 0 {
+                first_root = &data[rstart..rend];
+            }
+            cur = rend;
         }
-        // ARKEIDX8 在 root 列表之后有 0 填充直到 0x60，这里兼容两种定位：
-        // 若 0x60..0x68 数值合理优先使用 0x60/0x68/0x90 标准布局；否则按对齐扫描。
-        let (meta_off, pool_start, pool_len, node_count) = if cur <= 0x60 && data.len() >= 0x90 {
-            let pl = read_u64(data, 0x60)? as usize;
-            let nc = read_u64(data, 0x68)? as usize;
-            if 0x90usize.saturating_add(pl) <= data.len() && nc > 0 {
-                (0x60usize, 0x90usize, pl, nc)
-            } else {
-                return Err("ARKEIDX 头部 pool/node 字段异常".to_string());
+
+        // 定位 meta_off（依次含 pool_len/node_count/big_count/name_count/mark_count 共 0x30 字节）与 pool_start = meta_off + 0x30。
+        // 通过校验「pool 首条名字恰好等于 first_root 且各列总长度不超过文件末尾」精确匹配任何盘符数量的 ARKEIDX8/ARKEIDX9。
+        let try_layout = |mo: usize| -> Option<(usize, usize, usize, usize)> {
+            let ps = mo.checked_add(0x30)?;
+            if ps + 6 > data.len() {
+                return None;
             }
-        } else {
-            let mo = align8(cur);
-            let pl = read_u64(data, mo)? as usize;
-            let nc = read_u64(data, mo + 8)? as usize;
-            let ps = align8(mo + 0x30);
-            if ps.saturating_add(pl) <= data.len() && nc > 0 {
-                (mo, ps, pl, nc)
-            } else {
-                return Err("动态头部定位失败".to_string());
+            let pl = read_u64(data, mo).ok()? as usize;
+            let nc = read_u64(data, mo + 8).ok()? as usize;
+            if pl == 0 || nc == 0 {
+                return None;
             }
+            let nodes_st = align8(ps.checked_add(pl)?);
+            let nodes_ed = nodes_st.checked_add(nc.checked_mul(8)?)?;
+            if nodes_ed > data.len() {
+                return None;
+            }
+            if !first_root.is_empty() && first_root.len() < 0x7F {
+                let name_len = data[ps + 5] as usize;
+                if name_len != first_root.len()
+                    || ps + 6 + name_len > data.len()
+                    || &data[ps + 6..ps + 6 + name_len] != first_root
+                {
+                    return None;
+                }
+            }
+            Some((mo, ps, pl, nc))
         };
+
+        let mut found = None;
+        let scan_start = align8(cur);
+        let scan_end = scan_start.saturating_add(0x80).min(data.len().saturating_sub(0x30));
+        let mut cand = scan_start;
+        while cand <= scan_end {
+            if let Some(hit) = try_layout(cand) {
+                found = Some(hit);
+                break;
+            }
+            cand += 8;
+        }
+        // 兜底：仍尝试标准 0x60 固定布局（兼容自建索引等无首根约束情况）
+        let (meta_off, pool_start, pool_len, node_count) = found
+            .or_else(|| {
+                if cur <= 0x60 && data.len() >= 0x90 {
+                    let pl = read_u64(data, 0x60).ok()? as usize;
+                    let nc = read_u64(data, 0x68).ok()? as usize;
+                    if pl > 0 && nc > 0 && 0x90usize.saturating_add(pl) <= data.len() {
+                        return Some((0x60usize, 0x90usize, pl, nc));
+                    }
+                }
+                None
+            })
+            .ok_or_else(|| "ARKEIDX 头部 pool/node 字段异常".to_string())?;
 
         let nodes_start = align8(pool_start + pool_len);
         let nodes_bytes = node_count
@@ -1039,6 +1105,10 @@ impl ArkeIndex {
             return None;
         }
         let name = std::str::from_utf8(&pool[name_start..end]).ok()?;
+        // 拒绝包含控制字符（\0/\r/\n/\t 等）的异常名字池切片，防止脏数据拖死 UI 排版
+        if name.is_empty() || name.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return None;
+        }
         Some((mask, name))
     }
 
@@ -1301,8 +1371,9 @@ impl ArkeIndex {
     }
 }
 
-/// 支持 `r:`、`rg:`、`re:`、`regex:` 或 `/<pattern>/` 语法（忽略大小写，自动去除前缀后多余空格；
+/// 支持 `r:`、`rg:`、`re:`、`regex:` 或 `/<pattern>/` 语法（默认忽略大小写，自动去除前缀后多余空格；
 /// 正则主体至少 3 个字符才触发检索，避免单字符 `.` / `*` 匹配全盘）。
+/// 若直接输入通配符写法（如 `r: *.java`），正则编译失败时自动回退为通配符转正则。
 fn parse_query_regex(q: &str) -> Option<regex_lite::Regex> {
     let raw = if let Some(rest) = q.strip_prefix("rg:") {
         rest.trim()
@@ -1320,7 +1391,27 @@ fn parse_query_regex(q: &str) -> Option<regex_lite::Regex> {
     if raw.chars().count() < 3 {
         return None;
     }
-    regex_lite::Regex::new(&format!("(?i){raw}")).ok()
+    if let Ok(re) = regex_lite::Regex::new(&format!("(?i){raw}")) {
+        return Some(re);
+    }
+    // 兼容通配符写法：例如 `*.java`、`report_*.pdf`
+    if raw.contains('*') || raw.contains('?') {
+        let mut pat = String::with_capacity(raw.len() + 8);
+        pat.push_str("(?i)");
+        for ch in raw.chars() {
+            match ch {
+                '*' => pat.push_str(".*"),
+                '?' => pat.push('.'),
+                '.' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\' => {
+                    pat.push('\\');
+                    pat.push(ch);
+                }
+                _ => pat.push(ch),
+            }
+        }
+        return regex_lite::Regex::new(&pat).ok();
+    }
+    None
 }
 
 #[inline]
@@ -1579,5 +1670,23 @@ mod tests {
         assert!(!d.entries.is_empty());
         assert!(!d.gone.is_empty());
         assert!(d.entries.iter().any(|e| e.name.contains("settings.dat") || e.name.contains("backList")));
+    }
+
+    #[test]
+    fn test_load_real_arke_v9_single_drive() {
+        let path = Path::new(r"D:\rust\workspace\OneInput\dist\index-drive-s.alt.bin");
+        if !path.exists() {
+            return;
+        }
+        let idx = ArkeIndex::load_file(path).expect("load ARKEIDX9 single-drive");
+        println!(
+            "Loaded ARKEIDX9: {} nodes, meta={}",
+            idx.node_count,
+            idx.meta.is_some()
+        );
+        assert_eq!(idx.node_count, 9504);
+        assert!(idx.meta.is_some(), "ARKEIDX9 native sizes/mtimes should be detected");
+        assert!(idx.size_at(4, false).unwrap_or(0) > 0);
+        assert!(idx.mtime_at(4).unwrap_or(0) > 1_000_000_000);
     }
 }

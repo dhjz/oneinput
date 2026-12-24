@@ -324,6 +324,84 @@ pub fn show_native_context_menu(hwnd: HWND, path: &str, screen_x: i32, screen_y:
     }
 }
 
+pub enum ClipboardImage {
+    Encoded(Vec<u8>),
+    Dib(Vec<u8>),
+}
+
+/// 读取剪贴板中的文件列表（CF_HDROP）。
+pub fn read_clipboard_files(hwnd: HWND) -> Vec<String> {
+    use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
+    const CF_HDROP: u32 = 15;
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let handle = GetClipboardData(CF_HDROP);
+        if !handle.is_null() {
+            let hdrop = handle as HDROP;
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, std::ptr::null_mut(), 0) as usize;
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len + 1];
+                DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32);
+                buf.truncate(len);
+                out.push(String::from_utf16_lossy(&buf));
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
+/// 读取剪贴板中的图片数据（优先 PNG 格式，其次 CF_DIBV5 / CF_DIB），全程内存读取不落盘。
+pub fn read_clipboard_image(hwnd: HWND) -> Option<ClipboardImage> {
+    use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+    use windows_sys::Win32::System::Memory::GlobalSize;
+    const CF_DIB: u32 = 8;
+    const CF_DIBV5: u32 = 17;
+    const MAX_IMG_BYTES: usize = 32 * 1024 * 1024;
+
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return None;
+        }
+        let png_fmt = RegisterClipboardFormatW(wide("PNG").as_ptr());
+        let candidates = [(png_fmt, true), (CF_DIBV5, false), (CF_DIB, false)];
+        let mut out = None;
+        for (fmt, is_encoded) in candidates {
+            if fmt == 0 {
+                continue;
+            }
+            let handle = GetClipboardData(fmt);
+            if handle.is_null() {
+                continue;
+            }
+            let size = GlobalSize(handle);
+            if size == 0 || size > MAX_IMG_BYTES {
+                continue;
+            }
+            let ptr = GlobalLock(handle) as *const u8;
+            if !ptr.is_null() {
+                let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+                GlobalUnlock(handle);
+                out = Some(if is_encoded {
+                    ClipboardImage::Encoded(bytes)
+                } else {
+                    ClipboardImage::Dib(bytes)
+                });
+                break;
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
 pub fn read_clipboard_text(hwnd: HWND) -> Option<String> {
     unsafe {
         if OpenClipboard(hwnd) == 0 {
@@ -466,4 +544,214 @@ pub fn execute_action(action: &ActionKind, cfg: &AppConfig, hwnd: HWND) -> Optio
         }
         ActionKind::RebuildIndex | ActionKind::ToggleSide => None,
     }
+}
+
+const RUN_SUBKEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE_NAME: &str = "OneInput";
+pub const GITHUB_REPO_URL: &str = "https://github.com/dhjz/oneinput";
+const GITHUB_API_LATEST: &str = "https://api.github.com/repos/dhjz/oneinput/releases/latest";
+
+/// 检查是否已在 HKCU\Run 注册开机自启（无需管理员权限）。
+pub fn is_autostart_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+        };
+        let subkey = wide(RUN_SUBKEY);
+        let val_name = wide(RUN_VALUE_NAME);
+        let mut hkey = std::ptr::null_mut();
+        unsafe {
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            ) != 0
+            {
+                return false;
+            }
+            let mut typ = 0u32;
+            let mut len = 0u32;
+            let rc = RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut typ,
+                std::ptr::null_mut(),
+                &mut len,
+            );
+            RegCloseKey(hkey);
+            rc == 0 && len > 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 开启或关闭开机自启（写入 HKCU\Run，无需管理员权限）。
+pub fn set_autostart_enabled(enable: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegCreateKeyExW,
+            RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
+        };
+        let subkey = wide(RUN_SUBKEY);
+        let val_name = wide(RUN_VALUE_NAME);
+        unsafe {
+            if enable {
+                let exe = std::env::current_exe().map_err(|e| format!("无法获取路径：{e}"))?;
+                let value = wide(&format!("\"{}\"", exe.to_string_lossy()));
+                let mut hkey = std::ptr::null_mut();
+                let mut disp = 0u32;
+                let rc = RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    subkey.as_ptr(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    KEY_SET_VALUE,
+                    std::ptr::null(),
+                    &mut hkey,
+                    &mut disp,
+                );
+                if rc != 0 {
+                    return Err(format!("无法打开自启注册表键 (错误 {rc})"));
+                }
+                let rc2 = RegSetValueExW(
+                    hkey,
+                    val_name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    value.as_ptr().cast(),
+                    (value.len() * 2) as u32,
+                );
+                RegCloseKey(hkey);
+                if rc2 != 0 {
+                    return Err(format!("写入开机自启失败 (错误 {rc2})"));
+                }
+            } else {
+                let mut hkey = std::ptr::null_mut();
+                if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey)
+                    != 0
+                {
+                    return Ok(());
+                }
+                let _ = RegDeleteValueW(hkey, val_name.as_ptr());
+                RegCloseKey(hkey);
+            }
+            Ok(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enable;
+        Err("仅支持 Windows".to_string())
+    }
+}
+
+fn parse_ver_tuple(v: &str) -> (u32, u32, u32) {
+    let clean = v.trim().trim_start_matches(['v', 'V']);
+    let mut it = clean.split('.').map(|s| {
+        s.chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse::<u32>()
+            .unwrap_or(0)
+    });
+    (
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+    )
+}
+
+/// 检查 GitHub Releases 最新版本（dhjz/oneinput）。
+/// 返回 `Ok(Some((tag, html_url)))` 表示有新版本，`Ok(None)` 表示已是最新。
+pub fn check_latest_release() -> Result<Option<(String, String)>, String> {
+    let resp = ureq::get(GITHUB_API_LATEST)
+        .set("User-Agent", &format!("OneInput/{}", env!("CARGO_PKG_VERSION")))
+        .set("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(8))
+        .call()
+        .map_err(|e| format!("网络请求失败：{e}"))?;
+    let json: serde_json::Value = resp
+        .into_json()
+        .map_err(|e| format!("解析响应失败：{e}"))?;
+    let tag = json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "响应缺少 tag_name".to_string())?
+        .to_string();
+    let html_url = json
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or(GITHUB_REPO_URL)
+        .to_string();
+
+    let cur = parse_ver_tuple(env!("CARGO_PKG_VERSION"));
+    let latest = parse_ver_tuple(&tag);
+    if latest > cur {
+        Ok(Some((tag, html_url)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// 在后台线程检查更新并通过系统弹窗提示结果。
+pub fn check_update_with_dialog() {
+    std::thread::spawn(|| {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MessageBoxW,
+        };
+        let title = wide("OneInput 检查更新");
+        match check_latest_release() {
+            Ok(Some((tag, url))) => {
+                let body = wide(&format!(
+                    "发现新版本 {tag}（当前 v{}）。\n是否前往 GitHub 下载页面？",
+                    env!("CARGO_PKG_VERSION")
+                ));
+                let ret = unsafe {
+                    MessageBoxW(
+                        std::ptr::null_mut(),
+                        body.as_ptr(),
+                        title.as_ptr(),
+                        MB_YESNO | MB_ICONINFORMATION,
+                    )
+                };
+                if ret == IDYES {
+                    shell_open(&url);
+                }
+            }
+            Ok(None) => {
+                let body = wide(&format!(
+                    "当前已是最新版本 (v{})。",
+                    env!("CARGO_PKG_VERSION")
+                ));
+                unsafe {
+                    MessageBoxW(
+                        std::ptr::null_mut(),
+                        body.as_ptr(),
+                        title.as_ptr(),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
+            }
+            Err(e) => {
+                let body = wide(&format!("检查更新失败：\n{e}"));
+                unsafe {
+                    MessageBoxW(
+                        std::ptr::null_mut(),
+                        body.as_ptr(),
+                        title.as_ptr(),
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
+            }
+        }
+    });
 }

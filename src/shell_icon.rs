@@ -1,33 +1,98 @@
 //! 提取并缓存 Windows 系统自带文件/文件夹小图标（SHGetFileInfoW → cpui::Bitmap）。
 //! - 文件夹统一复用 `"__DIR__"`（盘符根目录除外）
 //! - `.exe` / `.lnk` / `.ico` / `.url` / `.msi` 按完整路径缓存以呈现真实独立图标
-//! - 其余普通文件按扩展名 + `SHGFI_USEFILEATTRIBUTES` 缓存，零磁盘 IO、微秒级命中
+//! - UI 线程始终只走 `SHGFI_USEFILEATTRIBUTES`（零磁盘 IO，绝不阻塞）；
+//!   本地固定盘上的真实独立图标通过后台线程异步加载完成后回填并重绘
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::mpsc::Sender;
 
 use cpui::Bitmap;
 
 const MAX_CACHE_ENTRIES: usize = 256;
 
+pub struct ShellIconMsg {
+    pub key: String,
+    pub rgba: Option<(u32, u32, Vec<u8>)>,
+}
+
 #[derive(Default)]
 pub struct ShellIconCache {
     map: HashMap<String, Option<Bitmap>>,
+    pending: HashSet<String>,
+    failed_real: HashSet<String>,
 }
 
 impl ShellIconCache {
-    pub fn get(&mut self, path: &str, is_dir: bool) -> Option<Bitmap> {
+    pub fn get(
+        &mut self,
+        path: &str,
+        is_dir: bool,
+        tx: &Sender<ShellIconMsg>,
+        hwnd: isize,
+        wm_done: u32,
+    ) -> Option<Bitmap> {
         let key = cache_key(path, is_dir);
         if let Some(cached) = self.map.get(&key) {
             return cached.clone();
         }
         if self.map.len() >= MAX_CACHE_ENTRIES {
             self.map.clear();
+            self.failed_real.clear();
         }
-        let bmp = load_shell_small_icon(path, is_dir)
-            .and_then(|(w, h, rgba)| Bitmap::from_rgba(w, h, rgba));
-        self.map.insert(key, bmp.clone());
-        bmp
+
+        // 先返回基于扩展名/属性的快速占位图标（零磁盘 IO，绝不卡死 UI 线程）
+        let fast_key = fast_fallback_key(path, is_dir);
+        let fallback_bmp = if let Some(cached) = self.map.get(&fast_key) {
+            cached.clone()
+        } else {
+            let bmp = load_shell_small_icon(path, is_dir, true)
+                .and_then(|(w, h, rgba)| Bitmap::from_rgba(w, h, rgba));
+            self.map.insert(fast_key.clone(), bmp.clone());
+            bmp
+        };
+
+        if needs_real_load(path, is_dir)
+            && !self.pending.contains(&key)
+            && !self.failed_real.contains(&key)
+        {
+            self.pending.insert(key.clone());
+            let path_owned = path.to_string();
+            let key_owned = key.clone();
+            let tx_clone = tx.clone();
+            std::thread::spawn(move || {
+                let t0 = std::time::Instant::now();
+                let rgba = load_shell_small_icon(&path_owned, is_dir, false);
+                let elapsed = t0.elapsed().as_millis();
+                if elapsed >= 50 {
+                    crate::log::warn(format!(
+                        "异步加载图标较慢 ({elapsed}ms): {path_owned}"
+                    ));
+                }
+                let _ = tx_clone.send(ShellIconMsg {
+                    key: key_owned,
+                    rgba,
+                });
+                post_icon_done(hwnd, wm_done);
+            });
+        } else if !needs_real_load(path, is_dir) && fast_key != key {
+            self.map.insert(key, fallback_bmp.clone());
+        }
+
+        fallback_bmp
+    }
+
+    pub fn apply_loaded(&mut self, msg: ShellIconMsg) -> bool {
+        self.pending.remove(&msg.key);
+        if let Some((w, h, rgba)) = msg.rgba {
+            if let Some(bmp) = Bitmap::from_rgba(w, h, rgba) {
+                self.map.insert(msg.key, Some(bmp));
+                return true;
+            }
+        }
+        self.failed_real.insert(msg.key);
+        false
     }
 }
 
@@ -53,8 +118,66 @@ fn cache_key(path: &str, is_dir: bool) -> String {
     }
 }
 
+fn fast_fallback_key(path: &str, is_dir: bool) -> String {
+    if is_dir {
+        return "__DIR__".to_string();
+    }
+    let lower = path.to_lowercase();
+    let ext = Path::new(&lower)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    if ext.is_empty() {
+        "__NOEXT__".to_string()
+    } else {
+        format!("__EXT__.{ext}")
+    }
+}
+
 #[cfg(windows)]
-fn load_shell_small_icon(path: &str, is_dir: bool) -> Option<(u32, u32, Vec<u8>)> {
+fn needs_real_load(path: &str, is_dir: bool) -> bool {
+    let norm = path.replace('/', "\\");
+    let is_root = is_dir && norm.len() <= 3 && norm.as_bytes().get(1) == Some(&b':');
+    if is_root {
+        return true;
+    }
+    if is_dir {
+        return false;
+    }
+    let ext_lower = Path::new(&norm)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext_lower.as_str(), "exe" | "lnk" | "ico" | "url" | "msi") {
+        return false;
+    }
+    is_fixed_drive(&norm)
+}
+
+#[cfg(not(windows))]
+fn needs_real_load(_path: &str, _is_dir: bool) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn post_icon_done(hwnd: isize, wm_done: u32) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+    unsafe {
+        PostMessageW(hwnd as HWND, wm_done, 0, 0);
+    }
+}
+
+#[cfg(not(windows))]
+fn post_icon_done(_hwnd: isize, _wm_done: u32) {}
+
+#[cfg(windows)]
+fn load_shell_small_icon(
+    path: &str,
+    is_dir: bool,
+    force_use_attrs: bool,
+) -> Option<(u32, u32, Vec<u8>)> {
     use windows_sys::Win32::Graphics::Gdi::{
         BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DeleteObject, GetDC,
         GetDIBits, GetObjectW, ReleaseDC,
@@ -73,7 +196,12 @@ fn load_shell_small_icon(path: &str, is_dir: bool) -> Option<(u32, u32, Vec<u8>)
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
     let is_root = is_dir && norm.len() <= 3 && norm.as_bytes().get(1) == Some(&b':');
-    let use_attrs = !is_root && (is_dir || !matches!(ext_lower.as_str(), "exe" | "lnk" | "ico" | "url" | "msi"));
+    // UI 线程强制走 SHGFI_USEFILEATTRIBUTES，非本地固定盘也强制走 SHGFI_USEFILEATTRIBUTES
+    let use_attrs = force_use_attrs
+        || (!is_root
+            && (!is_fixed_drive(&norm)
+                || is_dir
+                || !matches!(ext_lower.as_str(), "exe" | "lnk" | "ico" | "url" | "msi")));
 
     let query_target = if use_attrs {
         if is_dir {
@@ -197,7 +325,24 @@ fn load_shell_small_icon(path: &str, is_dir: bool) -> Option<(u32, u32, Vec<u8>)
     }
 }
 
+#[cfg(windows)]
+fn is_fixed_drive(path: &str) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_FIXED: u32 = 3;
+    let bytes = path.as_bytes();
+    if bytes.len() < 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let root = format!("{}:\\", (bytes[0] as char).to_ascii_uppercase());
+    let wroot: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { GetDriveTypeW(wroot.as_ptr()) == DRIVE_FIXED }
+}
+
 #[cfg(not(windows))]
-fn load_shell_small_icon(_path: &str, _is_dir: bool) -> Option<(u32, u32, Vec<u8>)> {
+fn load_shell_small_icon(
+    _path: &str,
+    _is_dir: bool,
+    _force_use_attrs: bool,
+) -> Option<(u32, u32, Vec<u8>)> {
     None
 }

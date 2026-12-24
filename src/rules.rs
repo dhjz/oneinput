@@ -162,7 +162,7 @@ impl InputMode {
             InputMode::Calc => "如 12*34+5...",
             InputMode::Hash => "文本/路径，或拖入文件...",
             InputMode::Base64 => "输入待编/解码文本...",
-            InputMode::Qr => "输入生成二维码内容...",
+            InputMode::Qr => "输入生成或拖入识别二维码",
             InputMode::Translate => "输入中/英文翻译...",
             InputMode::Web => "输入搜索关键词...",
             InputMode::Rule(_) => "输入规则参数...",
@@ -356,7 +356,7 @@ impl RuleEngine {
             ModeOption {
                 mode: InputMode::Qr,
                 label: "码".to_string(),
-                title: "生成二维码".to_string(),
+                title: "二维码".to_string(),
                 subtitle: String::new(),
                 badge: "QR".to_string(),
             },
@@ -415,8 +415,17 @@ impl RuleEngine {
 
         match mode {
             InputMode::Auto => {
-                let (items, net) = self.evaluate(raw_input, cfg);
                 let q = input;
+                let is_regex_file = q.starts_with("r:")
+                    || q.starts_with("rg:")
+                    || q.starts_with("re:")
+                    || q.starts_with("regex:")
+                    || (q.len() >= 2 && q.starts_with('/') && q.ends_with('/'));
+                if is_regex_file {
+                    return (Vec::new(), None, true);
+                }
+
+                let (items, net) = self.evaluate(raw_input, cfg);
                 let allow_files = !q.starts_with('=')
                     && !q.starts_with(':')
                     && !q.starts_with("> ")
@@ -436,6 +445,14 @@ impl RuleEngine {
                     && !q.starts_with("b64 ")
                     && !q.starts_with("base64 ")
                     && !is_known_cli_command(q);
+
+                // 自动模式兜底偏好：当偏好为 Web 且无特定规则命中时，优先走网页搜索而非文件搜索
+                if allow_files
+                    && items.is_empty()
+                    && cfg.default_mode == crate::config::DefaultMode::Web
+                {
+                    return self.evaluate_with_mode(raw_input, cfg, &InputMode::Web);
+                }
                 (items, net, allow_files)
             }
             InputMode::File => (Vec::new(), None, true),

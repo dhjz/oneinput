@@ -1,11 +1,14 @@
 //! 任务栏输入框（BarFrameApp）与弹出结果面板（DropdownFrameApp）的 CPUI 0.4.3 绘制。
 
-use cpui::{App, Bitmap, Color, Font, IconName, Rect, Ui};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use cpui::{App, Bitmap, Color, Font, IconName, Path, Rect, StrokeStyle, Ui};
 
 use crate::arke_index::{FileCategory, FileSizeFilter, FileTimeFilter};
 use crate::config::FileSortMode;
 use crate::indexer::{IndexStats, format_file_size, format_mtime};
-use crate::rules::ResultItem;
+use crate::rules::{ActionKind, ResultItem};
 use crate::theme::palette;
 
 pub const DROP_WIDTH_CONTEXT: f32 = 148.0;
@@ -43,6 +46,8 @@ pub enum FileRowAction {
     OpenFolder,
     CopyFile,
     CopyPath,
+    CopyText,
+    OpenUrl,
 }
 
 impl FileRowAction {
@@ -51,6 +56,8 @@ impl FileRowAction {
             FileRowAction::OpenFolder => "打开所在文件夹",
             FileRowAction::CopyFile => "复制文件",
             FileRowAction::CopyPath => "复制路径",
+            FileRowAction::CopyText => "复制内容",
+            FileRowAction::OpenUrl => "打开链接",
         }
     }
 
@@ -59,6 +66,8 @@ impl FileRowAction {
             FileRowAction::OpenFolder => IconName::FolderOpen,
             FileRowAction::CopyFile => IconName::Copy,
             FileRowAction::CopyPath => IconName::Link,
+            FileRowAction::CopyText => IconName::Copy,
+            FileRowAction::OpenUrl => IconName::Link,
         }
     }
 }
@@ -88,6 +97,33 @@ pub enum ProbeBadge {
     Checking(String),
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct BarTextMetrics {
+    pub text_x: f32,
+    pub win_start: usize,
+    /// 可见字符相对于 text_x 的累积 X 坐标（长度为 visible_chars.len() + 1，第 0 项为 0.0）
+    pub char_xs: Vec<f32>,
+}
+
+impl BarTextMetrics {
+    pub fn hit_cursor(&self, mx: f32, total_chars: usize) -> usize {
+        if self.char_xs.len() <= 1 {
+            return total_chars;
+        }
+        let rel = mx - self.text_x;
+        if rel <= 0.0 {
+            return self.win_start.min(total_chars);
+        }
+        for i in 0..(self.char_xs.len() - 1) {
+            let mid = (self.char_xs[i] + self.char_xs[i + 1]) * 0.5;
+            if rel < mid {
+                return (self.win_start + i).min(total_chars);
+            }
+        }
+        (self.win_start + self.char_xs.len() - 1).min(total_chars)
+    }
+}
+
 pub struct BarFrameApp {
     pub width: f32,
     pub height: f32,
@@ -99,10 +135,13 @@ pub struct BarFrameApp {
     pub mode_label: String,
     pub placeholder: String,
     pub query: String,
+    pub anchor: usize,
     pub cursor: usize,
-    pub select_all: bool,
     pub caret_on: bool,
+    pub bar_opacity: f32,
+    pub bar_border_color: Option<u32>,
     pub badge: Option<ProbeBadge>,
+    pub metrics: Rc<RefCell<BarTextMetrics>>,
 }
 
 impl App for BarFrameApp {
@@ -117,10 +156,13 @@ impl App for BarFrameApp {
         let mode_label = self.mode_label.clone();
         let placeholder = self.placeholder.clone();
         let query = self.query.clone();
+        let anchor = self.anchor;
         let cursor = self.cursor;
-        let select_all = self.select_all;
         let caret_on = self.caret_on;
+        let bar_opacity = self.bar_opacity.clamp(0.0, 1.0);
+        let bar_border_color = self.bar_border_color;
         let badge = self.badge.clone();
+        let metrics = self.metrics.clone();
 
         ui.canvas(w, h).paint(move |p| {
             let pill = Rect::new(1.0, 1.0, (w - 2.0).max(1.0), (h - 2.0).max(1.0));
@@ -130,20 +172,53 @@ impl App for BarFrameApp {
             let border = if focused || mode_menu_open {
                 pal.pill_border_focus
             } else if hovered {
-                pal.text_muted.alpha(0.45)
+                if let Some(rgb) = bar_border_color {
+                    Color::hex(rgb).alpha(1.0)
+                } else if self.dark {
+                    Color::hex(0xFFFFFF).alpha(0.32)
+                } else {
+                    Color::hex(0x9EA5B2).alpha(0.88)
+                }
+            } else if let Some(rgb) = bar_border_color {
+                Color::hex(rgb).alpha(0.92)
             } else {
-                pal.pill_border
+                pal.pill_border.alpha(bar_opacity.max(0.20))
+            };
+            let bg_alpha = if focused || mode_menu_open {
+                if bar_opacity <= 0.01 {
+                    0.0
+                } else {
+                    (bar_opacity + 0.12).min(1.0)
+                }
+            } else {
+                bar_opacity
             };
             let bg = if focused || mode_menu_open {
-                pal.pill_bg_focus
+                pal.pill_bg_focus.alpha(bg_alpha)
             } else {
-                pal.pill_bg
+                pal.pill_bg.alpha(bg_alpha)
             };
 
-            p.rounded(pill, r, border);
+            // 先画背景填充，再画空心圆角边框（避免透明背景时露出实心蓝色底！）
             let inner = Rect::new(pill.x + 1.0, pill.y + 1.0, pill.w - 2.0, pill.h - 2.0);
             let inner_r = (r - 1.0).max(1.0);
-            p.rounded(inner, inner_r, bg);
+            if bg.a > 0.001 {
+                p.rounded(inner, inner_r, bg);
+            }
+
+            let sr = r - 0.6;
+            let cx_l = pill.x + r;
+            let cx_r = pill.x + pill.w - r;
+            let cy = pill.y + r;
+            let mut border_path = Path::new();
+            border_path
+                .move_to(cx_l, cy - sr)
+                .line_to(cx_r, cy - sr)
+                .arc((cx_r, cy), sr, -std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2)
+                .line_to(cx_l, cy + sr)
+                .arc((cx_l, cy), sr, std::f32::consts::FRAC_PI_2, std::f32::consts::PI * 1.5)
+                .close();
+            p.stroke_path(&border_path, StrokeStyle::new(1.2), border);
 
             // 左侧 Select 模式选择框：左半圆贴合外框，右边直角边贴合竖线，去掉小圆点节省空间
             let sel_w = SELECT_BOX_W;
@@ -218,6 +293,12 @@ impl App for BarFrameApp {
             let text_y = pill.y + (pill.h - 15.0) * 0.5;
 
             if query.is_empty() {
+                if let Ok(mut m) = metrics.try_borrow_mut() {
+                    m.text_x = text_x;
+                    m.win_start = 0;
+                    m.char_xs.clear();
+                    m.char_xs.push(0.0);
+                }
                 let ph = truncate_fit(p, font, &placeholder, text_max_w);
                 p.text(font, (text_x, text_y), &ph, pal.text_muted);
                 if focused && caret_on {
@@ -230,22 +311,48 @@ impl App for BarFrameApp {
             } else {
                 let chars: Vec<char> = query.chars().collect();
                 let clamped_cursor = cursor.min(chars.len());
-                let (shown, shown_cursor) = window_fit(p, font, &chars, clamped_cursor, text_max_w);
-                let tw = p.measure(font, &shown);
+                let clamped_anchor = anchor.min(chars.len());
+                let (shown, win_start, shown_cursor) =
+                    window_fit(p, font, &chars, clamped_cursor, text_max_w);
+                let shown_chars: Vec<char> = shown.chars().collect();
+                let shown_end = win_start + shown_chars.len();
 
-                if focused && select_all {
-                    p.rounded(
-                        Rect::new(text_x - 1.0, pill.y + 6.0, tw + 2.0, pill.h - 12.0),
-                        3.0,
-                        pal.accent.alpha(0.28),
-                    );
+                // 计算每个可见字符边界 X 坐标，供鼠标拖选/点击定位复用
+                let mut char_xs = Vec::with_capacity(shown_chars.len() + 1);
+                char_xs.push(0.0);
+                let mut prefix = String::with_capacity(shown.len());
+                for ch in &shown_chars {
+                    prefix.push(*ch);
+                    char_xs.push(p.measure(font, &prefix));
+                }
+                if let Ok(mut m) = metrics.try_borrow_mut() {
+                    m.text_x = text_x;
+                    m.win_start = win_start;
+                    m.char_xs = char_xs.clone();
+                }
+
+                let sel_lo = clamped_anchor.min(clamped_cursor);
+                let sel_hi = clamped_anchor.max(clamped_cursor);
+                let has_sel = sel_lo != sel_hi;
+
+                if focused && has_sel {
+                    let vis_lo = sel_lo.max(win_start).min(shown_end) - win_start;
+                    let vis_hi = sel_hi.max(win_start).min(shown_end) - win_start;
+                    if vis_hi > vis_lo {
+                        let sx = text_x + char_xs[vis_lo];
+                        let sw = (char_xs[vis_hi] - char_xs[vis_lo]).max(2.0);
+                        p.rounded(
+                            Rect::new(sx - 0.5, pill.y + 6.0, sw + 1.0, pill.h - 12.0),
+                            3.0,
+                            pal.accent.alpha(0.28),
+                        );
+                    }
                 }
 
                 p.text(font, (text_x, text_y), &shown, pal.text_primary);
 
-                if focused && caret_on && !select_all {
-                    let prefix: String = shown.chars().take(shown_cursor).collect();
-                    let cx = text_x + p.measure(font, &prefix);
+                if focused && caret_on && !has_sel {
+                    let cx = text_x + char_xs.get(shown_cursor).copied().unwrap_or(0.0);
                     p.rounded(
                         Rect::new(cx, pill.y + 7.0, 1.5, pill.h - 14.0),
                         0.75,
@@ -258,23 +365,24 @@ impl App for BarFrameApp {
 }
 
 /// 当文本超宽时，确保 cursor 始终落在可见窗口内。
+/// 返回 `(可见文本, 窗口起始字符索引, 光标在可见文本内的字符偏移)`。
 fn window_fit(
     p: &mut cpui::Painter<'_>,
     font: Font,
     chars: &[char],
     cursor: usize,
     max_w: f32,
-) -> (String, usize) {
+) -> (String, usize, usize) {
     let full: String = chars.iter().collect();
     if p.measure(font, &full) <= max_w {
-        return (full, cursor);
+        return (full, 0, cursor);
     }
     let mut start = 0usize;
     let mut end = chars.len();
     while start < cursor {
         let cand: String = chars[start..end].iter().collect();
         if p.measure(font, &cand) <= max_w {
-            return (cand, cursor - start);
+            return (cand, start, cursor - start);
         }
         start += 1;
     }
@@ -282,10 +390,10 @@ fn window_fit(
         end -= 1;
         let cand: String = chars[start..end].iter().collect();
         if p.measure(font, &cand) <= max_w {
-            return (cand, cursor - start);
+            return (cand, start, cursor - start);
         }
     }
-    (String::new(), 0)
+    (String::new(), cursor, 0)
 }
 
 #[allow(dead_code)]
@@ -294,15 +402,24 @@ fn tail_fit(p: &mut cpui::Painter<'_>, font: Font, s: &str, max_w: f32) -> Strin
         return s.to_string();
     }
     let chars: Vec<char> = s.chars().collect();
-    let mut start = 0usize;
-    while start < chars.len() {
-        let candidate: String = chars[start..].iter().collect();
+    // 二分查找可容纳的最长尾部（O(log N)）
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    let mut best = chars.len();
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let candidate: String = chars[mid..].iter().collect();
         if p.measure(font, &candidate) <= max_w {
-            return candidate;
+            best = mid;
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        } else {
+            lo = mid + 1;
         }
-        start += 1;
     }
-    String::new()
+    chars[best..].iter().collect()
 }
 
 fn truncate_fit(p: &mut cpui::Painter<'_>, font: Font, s: &str, max_w: f32) -> String {
@@ -310,16 +427,30 @@ fn truncate_fit(p: &mut cpui::Painter<'_>, font: Font, s: &str, max_w: f32) -> S
         return s.to_string();
     }
     let chars: Vec<char> = s.chars().collect();
-    let mut end = chars.len();
-    while end > 0 {
-        let mut candidate: String = chars[..end].iter().collect();
+    // 二分查找可容纳的最长前缀（O(log N)）
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    let mut best = 0usize;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let mut candidate: String = chars[..mid].iter().collect();
         candidate.push('…');
         if p.measure(font, &candidate) <= max_w {
-            return candidate;
+            best = mid;
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
         }
-        end -= 1;
     }
-    String::new()
+    if best == 0 {
+        return String::new();
+    }
+    let mut out: String = chars[..best].iter().collect();
+    out.push('…');
+    out
 }
 
 fn truncate_middle_fit(p: &mut cpui::Painter<'_>, font: Font, s: &str, max_w: f32) -> String {
@@ -330,15 +461,30 @@ fn truncate_middle_fit(p: &mut cpui::Painter<'_>, font: Font, s: &str, max_w: f3
     if chars.len() <= 6 {
         return truncate_fit(p, font, s, max_w);
     }
-    // 保留盘符/开头与末级目录名
+    // 保留盘符/开头与末级目录名，二分查找最长尾部
     let head_keep = chars.len().min(10);
-    let tail_keep = chars.len().saturating_sub(head_keep);
-    for keep_tail in (4..=tail_keep).rev() {
-        let keep_head = head_keep.min(chars.len() - keep_tail);
-        let head: String = chars[..keep_head].iter().collect();
-        let tail: String = chars[chars.len() - keep_tail..].iter().collect();
-        let cand = format!("{head}…{tail}");
-        if p.measure(font, &cand) <= max_w {
+    let tail_max = chars.len().saturating_sub(head_keep);
+    if tail_max >= 4 {
+        let mut lo = 4usize;
+        let mut hi = tail_max;
+        let mut best: Option<String> = None;
+        while lo <= hi {
+            let keep_tail = (lo + hi) / 2;
+            let keep_head = head_keep.min(chars.len() - keep_tail);
+            let head: String = chars[..keep_head].iter().collect();
+            let tail: String = chars[chars.len() - keep_tail..].iter().collect();
+            let cand = format!("{head}…{tail}");
+            if p.measure(font, &cand) <= max_w {
+                best = Some(cand);
+                lo = keep_tail + 1;
+            } else {
+                if keep_tail <= 4 {
+                    break;
+                }
+                hi = keep_tail - 1;
+            }
+        }
+        if let Some(cand) = best {
             return cand;
         }
     }
@@ -522,6 +668,24 @@ impl DropdownLayout {
         )
     }
 
+    pub fn qr_action_buttons(row_r: Rect, has_open: bool) -> Vec<(FileRowAction, Rect)> {
+        let by = row_r.y + (row_r.h - ACTION_BTN_SIZE) * 0.5;
+        let right = row_r.x + row_r.w - 8.0;
+        if has_open {
+            let open_r = Rect::new(right - ACTION_BTN_SIZE, by, ACTION_BTN_SIZE, ACTION_BTN_SIZE);
+            let copy_r = Rect::new(
+                open_r.x - ACTION_BTN_GAP - ACTION_BTN_SIZE,
+                by,
+                ACTION_BTN_SIZE,
+                ACTION_BTN_SIZE,
+            );
+            vec![(FileRowAction::CopyText, copy_r), (FileRowAction::OpenUrl, open_r)]
+        } else {
+            let copy_r = Rect::new(right - ACTION_BTN_SIZE, by, ACTION_BTN_SIZE, ACTION_BTN_SIZE);
+            vec![(FileRowAction::CopyText, copy_r)]
+        }
+    }
+
     pub fn action_buttons(row_r: Rect) -> [(FileRowAction, Rect); 3] {
         let by = row_r.y + 4.0;
         let right = row_r.x + row_r.w - 8.0;
@@ -544,6 +708,11 @@ impl DropdownLayout {
             (FileRowAction::CopyPath, path_r),
         ]
     }
+}
+
+fn is_qr_result_item(item: &ResultItem) -> bool {
+    matches!(item.action, ActionKind::Copy { ref text } if !text.is_empty())
+        && matches!(item.badge.as_str(), "QR" | "URL")
 }
 
 fn rect_contains(r: Rect, x: f32, y: f32) -> bool {
@@ -691,12 +860,20 @@ impl DropdownFrameApp {
         }
         let lay = self.layout();
         for g in &lay.rows {
-            if !g.is_file_card {
-                continue;
-            }
             let Some(item) = self.items.get(g.index) else {
                 continue;
             };
+            if !g.is_file_card {
+                if is_qr_result_item(item) {
+                    let has_open = matches!(item.alt_action, Some(ActionKind::Url { .. }));
+                    for (act, br) in DropdownLayout::qr_action_buttons(g.rect, has_open) {
+                        if rect_contains(br, mx, my) {
+                            return Some((g.index, act));
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(meta) = &item.file_meta else {
                 continue;
             };
@@ -1049,8 +1226,42 @@ impl App for DropdownFrameApp {
                                 br.x + br.w + 8.0
                             };
 
+                            let is_qr = !is_menu && is_qr_result_item(item);
+                            let qr_right_reserve = if is_qr {
+                                let has_open = matches!(item.alt_action, Some(ActionKind::Url { .. }));
+                                let btns = DropdownLayout::qr_action_buttons(row_r, has_open);
+                                for (act, br) in &btns {
+                                    let btn_hov = action_hover == Some((g.index, *act));
+                                    let btn_bg = if btn_hov {
+                                        pal.accent.alpha(0.18)
+                                    } else if dark {
+                                        Color::hex(0xFFFFFF).alpha(0.08)
+                                    } else {
+                                        Color::hex(0x000000).alpha(0.05)
+                                    };
+                                    let btn_fg = if btn_hov {
+                                        pal.accent
+                                    } else {
+                                        pal.text_secondary
+                                    };
+                                    p.rounded(*br, 5.0, btn_bg);
+                                    let ir = Rect::new(
+                                        br.x + (br.w - 13.0) * 0.5,
+                                        br.y + (br.h - 13.0) * 0.5,
+                                        13.0,
+                                        13.0,
+                                    );
+                                    p.icon(act.icon(), ir, btn_fg);
+                                }
+                                (btns.len() as f32) * (ACTION_BTN_SIZE + ACTION_BTN_GAP) + 8.0
+                            } else {
+                                0.0
+                            };
+
                             let sub_f = Font::ui(11.5);
-                            let right_text = if mode_menu
+                            let right_text = if is_qr {
+                                ""
+                            } else if mode_menu
                                 && (is_active || is_hov)
                                 && !item.subtitle.is_empty()
                             {
@@ -1063,7 +1274,7 @@ impl App for DropdownFrameApp {
 
                             if !right_text.is_empty() {
                                 let title_w = p.measure(title_f, &item.title);
-                                let avail_total = (row_r.x + row_r.w - tx - 10.0).max(40.0);
+                                let avail_total = (row_r.x + row_r.w - tx - 10.0 - qr_right_reserve).max(40.0);
                                 let max_title_w = if is_menu {
                                     title_w.min(avail_total * 0.55)
                                 } else {
@@ -1089,7 +1300,7 @@ impl App for DropdownFrameApp {
                                     );
                                 }
                             } else {
-                                let max_tw = (row_r.x + row_r.w - tx - 10.0).max(40.0);
+                                let max_tw = (row_r.x + row_r.w - tx - 10.0 - qr_right_reserve).max(40.0);
                                 let shown_title = truncate_fit(p, title_f, &item.title, max_tw);
                                 p.text(
                                     title_f,

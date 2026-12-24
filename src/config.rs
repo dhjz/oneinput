@@ -79,10 +79,16 @@ pub struct AppConfig {
     pub offset_x: f32,
     /// 垂直方向微调偏移（逻辑像素，正值向下、负值向上）
     pub offset_y: f32,
-    /// 主题：auto / light / dark
+    /// 主题：auto / light / dark（弹窗与设置页）
     pub theme: ThemeMode,
-    /// 启用全局热键 Alt+Space
+    /// 输入框独立主题：auto / light / dark（适配 Win10/11 深色任务栏 + 浅色弹窗）
+    #[serde(default = "default_theme_mode")]
+    pub bar_theme: ThemeMode,
+    /// 启用全局唤醒热键
     pub hotkey_alt_space: bool,
+    /// 自定义全局唤醒热键（如 "Alt+Space"、"Ctrl+Shift+F"、"Ctrl+Q"）
+    #[serde(default = "default_hotkey_text")]
+    pub hotkey_text: String,
     /// 可选：Arke 的 AppData 目录（如 "E:\\Programs\\Arke\\AppData"）。
     /// 配置后直接复用该目录下所有 index*.bin（ARKEIDX8/ARKEIDX9），免扫盘秒加载。
     pub arke_data_dir: String,
@@ -110,6 +116,26 @@ pub struct AppConfig {
     pub file_sort: FileSortMode,
     /// 启动默认模式（自动识别 / 文件搜索 / 网页搜索）
     pub default_mode: DefaultMode,
+    /// 空输入框聚焦时是否自动展开模式选项（默认 false）
+    pub expand_on_focus: bool,
+    /// 输入框背景不透明度（0.0–1.0，边框最低保留 0.2，文字保持不透明）
+    #[serde(default = "default_bar_opacity")]
+    pub bar_opacity: f32,
+    /// 自定义输入框边框颜色（如 `#C6CAD3`，留空则跟随主题默认色）
+    #[serde(default)]
+    pub bar_border_color: String,
+}
+
+fn default_theme_mode() -> ThemeMode {
+    ThemeMode::Auto
+}
+
+fn default_bar_opacity() -> f32 {
+    0.50
+}
+
+fn default_hotkey_text() -> String {
+    "Alt+Space".to_string()
 }
 
 fn is_windows_11() -> bool {
@@ -167,8 +193,14 @@ impl Default for AppConfig {
             offset_x: 0.0,
             offset_y: 0.0,
             theme: ThemeMode::Auto,
+            bar_theme: if is_windows_11() {
+                ThemeMode::Light
+            } else {
+                ThemeMode::Dark
+            },
             hotkey_alt_space: true,
-            arke_data_dir: String::new(),
+            hotkey_text: default_hotkey_text(),
+            arke_data_dir: "~\\AppData\\Local\\Arke".to_string(),
             search_roots: Vec::new(),
             skip_build_dirs: true,
             exclude_system_dirs: true,
@@ -184,6 +216,9 @@ impl Default for AppConfig {
             putty_path: String::new(),
             file_sort: FileSortMode::default(),
             default_mode: DefaultMode::default(),
+            expand_on_focus: false,
+            bar_opacity: default_bar_opacity(),
+            bar_border_color: String::new(),
         }
     }
 }
@@ -193,6 +228,54 @@ pub fn exe_dir() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 展开路径中的 `~`（用户主目录）与 `%ENV%` 环境变量（大小写不敏感）。
+pub fn expand_user_path(raw: &str) -> PathBuf {
+    let mut s = raw.trim().trim_matches('"').to_string();
+    if s.contains('%') {
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s.as_str();
+        while let Some(start) = rest.find('%') {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            if let Some(end) = after.find('%') {
+                let name = &after[..end];
+                if !name.is_empty() {
+                    let val = std::env::var(name).ok().or_else(|| {
+                        let lower = name.to_ascii_lowercase();
+                        std::env::vars()
+                            .find(|(k, _)| k.to_ascii_lowercase() == lower)
+                            .map(|(_, v)| v)
+                    });
+                    if let Some(v) = val {
+                        out.push_str(&v);
+                    } else {
+                        out.push('%');
+                        out.push_str(name);
+                        out.push('%');
+                    }
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            rest = after;
+        }
+        out.push_str(rest);
+        s = out;
+    }
+    if s == "~" || s.starts_with("~/") || s.starts_with("~\\") {
+        if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            let tail = s[1..].trim_start_matches(['/', '\\']);
+            return if tail.is_empty() {
+                PathBuf::from(home)
+            } else {
+                PathBuf::from(home).join(tail)
+            };
+        }
+    }
+    PathBuf::from(s)
 }
 
 pub fn data_dir() -> PathBuf {

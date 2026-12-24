@@ -4,7 +4,7 @@
 //! - 首次运行或手动触发「重建文件索引」时，调用 `arke_build` 按 Arke 同款规则建库落盘到
 //!   `<exe_dir>\data\index.bin`（默认启用 `skip_build_dirs`），随后立即 mmap 打开。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use crate::arke_index::{FileCategory, FileSizeFilter, FileTimeFilter};
@@ -36,6 +36,7 @@ pub struct IndexStats {
 #[derive(Default)]
 struct IndexData {
     arke: Option<crate::arke_index::ArkeIndexSet>,
+    source_dir: Option<PathBuf>,
     stats: IndexStats,
 }
 
@@ -44,13 +45,21 @@ pub struct FileIndex {
     inner: Arc<RwLock<IndexData>>,
 }
 
-fn write_status_file(status: &str, entries: usize, bytes: u64, pruned_dirs: usize, elapsed_ms: u64) {
+fn write_status_file(
+    status: &str,
+    source: &str,
+    entries: usize,
+    bytes: u64,
+    pruned_dirs: usize,
+    elapsed_ms: u64,
+) {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let obj = serde_json::json!({
         "status": status,
+        "source": source,
         "entries": entries,
         "bytes": bytes,
         "pruned_dirs": pruned_dirs,
@@ -72,17 +81,30 @@ impl FileIndex {
         self.inner.read().map(|g| g.stats.clone()).unwrap_or_default()
     }
 
+    /// 卸载当前 mmap 视图但保留 stats 与 source_dir，供下次搜索时惰性重新映射。
+    pub fn unload_mmap(&self) {
+        let unloaded = if let Ok(mut g) = self.inner.write() {
+            g.arke.take().is_some()
+        } else {
+            false
+        };
+        if unloaded {
+            crate::log::info("索引映射已空闲卸载（下次检索自动重新映射）");
+        }
+    }
+
     /// 卸载当前 mmap 视图并删除本地 data\index.bin（释放文件句柄后再删）。
     pub fn clear_and_delete_local(&self) {
         if let Ok(mut g) = self.inner.write() {
             g.arke = None;
+            g.source_dir = None;
             g.stats = IndexStats::default();
         }
         let local_bin = crate::config::data_dir().join("index.bin");
         if local_bin.exists() {
             let _ = std::fs::remove_file(&local_bin);
         }
-        write_status_file("未建索引", 0, 0, 0, 0);
+        write_status_file("未建索引", "无", 0, 0, 0, 0);
     }
 
     /// 启动时调用：优先 mmap 复用 Arke 目录索引，其次 mmap 复用 <exe_dir>\data\index.bin；
@@ -94,9 +116,12 @@ impl FileIndex {
         let idx = self.clone();
         std::thread::spawn(move || {
             let arke_dir = cfg.arke_data_dir.trim();
-            if !arke_dir.is_empty() && idx.try_load_arke_dir(Path::new(arke_dir)) {
-                on_done();
-                return;
+            if !arke_dir.is_empty() {
+                let expanded = crate::config::expand_user_path(arke_dir);
+                if idx.try_load_arke_dir(&expanded) {
+                    on_done();
+                    return;
+                }
             }
             let local_bin = crate::config::data_dir().join("index.bin");
             if local_bin.exists() && idx.try_load_arke_dir(&crate::config::data_dir()) {
@@ -116,9 +141,12 @@ impl FileIndex {
         let idx = self.clone();
         std::thread::spawn(move || {
             let arke_dir = cfg.arke_data_dir.trim();
-            if !arke_dir.is_empty() && idx.try_load_arke_dir(Path::new(arke_dir)) {
-                on_done();
-                return;
+            if !arke_dir.is_empty() {
+                let expanded = crate::config::expand_user_path(arke_dir);
+                if idx.try_load_arke_dir(&expanded) {
+                    on_done();
+                    return;
+                }
             }
             let local_bin = crate::config::data_dir().join("index.bin");
             idx.build_local_and_mmap(&cfg, &local_bin, &on_done);
@@ -134,9 +162,9 @@ impl FileIndex {
                 let file_count = set.indexes.len();
                 let has_meta = set.has_meta;
                 let label = if dir == crate::config::data_dir() {
-                    "data\\index.bin".to_string()
+                    "自有 (data\\index.bin)".to_string()
                 } else {
-                    format!("Arke({file_count}库)")
+                    format!("Arke ({file_count} 库)")
                 };
                 crate::log::info(format!(
                     "已 mmap 索引目录 {:?}: {} 个文件, {} 项, {} 字节, 元数据={}, 耗时 {}ms",
@@ -144,17 +172,18 @@ impl FileIndex {
                 ));
                 if let Ok(mut g) = self.inner.write() {
                     g.arke = Some(set);
+                    g.source_dir = Some(dir.to_path_buf());
                     g.stats = IndexStats {
                         indexing: false,
                         total_entries,
                         total_bytes,
                         skipped_dirs: 0,
                         elapsed_ms,
-                        source_label: label,
+                        source_label: label.clone(),
                         has_meta,
                     };
                 }
-                write_status_file("索引完成", total_entries, total_bytes, 0, elapsed_ms);
+                write_status_file("索引完成", &label, total_entries, total_bytes, 0, elapsed_ms);
                 true
             }
             Err(e) => {
@@ -171,30 +200,33 @@ impl FileIndex {
         if let Ok(mut g) = self.inner.write() {
             g.stats.indexing = true;
         }
-        write_status_file("索引中", 0, 0, 0, 0);
+        write_status_file("索引中", "自有 (data\\index.bin)", 0, 0, 0, 0);
         on_done();
 
         match crate::arke_build::build_to_file(cfg, local_bin) {
             Ok(summary) => {
                 let set = crate::arke_index::ArkeIndexSet::load_dir(&crate::config::data_dir()).ok();
                 let has_meta = set.as_ref().map(|s| s.has_meta).unwrap_or(false);
+                let label = format!(
+                    "自有 (data\\index.bin {:.1}MB)",
+                    summary.file_bytes as f64 / (1024.0 * 1024.0)
+                );
                 if let Ok(mut g) = self.inner.write() {
                     g.arke = set;
+                    g.source_dir = Some(crate::config::data_dir());
                     g.stats = IndexStats {
                         indexing: false,
                         total_entries: summary.total_nodes,
                         total_bytes: summary.file_bytes,
                         skipped_dirs: summary.pruned_dirs,
                         elapsed_ms: summary.elapsed_ms,
-                        source_label: format!(
-                            "data\\index.bin ({:.1}MB)",
-                            summary.file_bytes as f64 / (1024.0 * 1024.0)
-                        ),
+                        source_label: label.clone(),
                         has_meta,
                     };
                 }
                 write_status_file(
                     "索引完成",
+                    &label,
                     summary.total_nodes,
                     summary.file_bytes,
                     summary.pruned_dirs,
@@ -206,7 +238,7 @@ impl FileIndex {
                 if let Ok(mut g) = self.inner.write() {
                     g.stats.indexing = false;
                 }
-                write_status_file("索引失败", 0, 0, 0, 0);
+                write_status_file("索引失败", "自有 (data\\index.bin)", 0, 0, 0, 0);
             }
         }
         on_done();
@@ -234,6 +266,21 @@ impl FileIndex {
         sort: FileSortMode,
         limit: usize,
     ) -> Vec<FileEntry> {
+        let need_reload = match self.inner.read() {
+            Ok(g) => {
+                if g.arke.is_some() {
+                    None
+                } else {
+                    g.source_dir.clone()
+                }
+            }
+            Err(_) => return Vec::new(),
+        };
+        if let Some(dir) = need_reload {
+            if !self.try_load_arke_dir(&dir) {
+                return Vec::new();
+            }
+        }
         let guard = match self.inner.read() {
             Ok(g) => g,
             Err(_) => return Vec::new(),
