@@ -25,8 +25,9 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DispatchMessageW, FindWindowW, FindWindowExW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+    DispatchMessageW, FindWindowW, FindWindowExW, GW_HWNDNEXT, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetSystemMetrics, GetWindow, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, IDC_IBEAM,
     IDI_APPLICATION, IMAGE_ICON, KillTimer, LoadCursorW, LoadIconW, LoadImageW, MF_SEPARATOR,
     MF_STRING, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSCREEN,
     SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor,
@@ -63,6 +64,7 @@ const WM_TRANSLATE_DONE: u32 = WM_USER + 13;
 const WM_HASH_DONE: u32 = WM_USER + 14;
 const WM_SEARCH_DONE: u32 = WM_USER + 18;
 const WM_ICON_DONE: u32 = WM_USER + 19;
+const WM_SYNC_STATE: u32 = WM_USER + 20;
 const WM_DROPFILES: u32 = 0x0233;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -72,6 +74,9 @@ const TIMER_TOAST: usize = 3;
 const TIMER_SEARCH: usize = 4;
 const TIMER_INDEX_UNLOAD: usize = 5;
 const TIMER_INDEX_AUTO_REBUILD: usize = 6;
+const TIMER_Z_RECHECK: usize = 7;
+const Z_RECHECK_DELAY_MS: u32 = 40;
+const POSITION_CHECK_MS: u32 = 2_000;
 const INDEX_IDLE_UNLOAD_MS: u32 = 30_000;
 const INDEX_AUTO_REBUILD_CHECK_MS: u32 = 60_000;
 const SEARCH_DEBOUNCE_MS: u32 = 250;
@@ -186,6 +191,167 @@ fn is_system_dark() -> bool {
     }
 }
 
+type WinEventProc = Option<
+    unsafe extern "system" fn(
+        h_win_event_hook: isize,
+        event: u32,
+        hwnd: HWND,
+        id_object: i32,
+        id_child: i32,
+        id_event_thread: u32,
+        dwms_event_time: u32,
+    ),
+>;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetWinEventHook(
+        event_min: u32,
+        event_max: u32,
+        hmod_win_event_proc: isize,
+        pfn_win_event_proc: WinEventProc,
+        id_process: u32,
+        id_thread: u32,
+        dw_flags: u32,
+    ) -> isize;
+    fn UnhookWinEvent(h_win_event_hook: isize) -> i32;
+}
+
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_SYSTEM_CAPTURESTART: u32 = 0x0008;
+const EVENT_SYSTEM_CAPTUREEND: u32 = 0x0009;
+const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
+const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
+const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
+const OBJID_WINDOW: i32 = 0;
+const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+
+thread_local! {
+    static HOOK_BAR_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static HOOK_HANDLES: std::cell::Cell<[isize; 4]> = const { std::cell::Cell::new([0; 4]) };
+    static SYNC_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: isize,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    if event == EVENT_OBJECT_LOCATIONCHANGE {
+        if id_object != OBJID_WINDOW || id_child != 0 || hwnd.is_null() {
+            return;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if hwnd != fg {
+            return;
+        }
+    }
+    let already_pending = SYNC_PENDING.with(|c| {
+        let p = c.get();
+        if !p {
+            c.set(true);
+        }
+        p
+    });
+    if already_pending {
+        return;
+    }
+    let bar_raw = HOOK_BAR_HWND.with(|c| c.get());
+    if bar_raw != 0 {
+        let ok = unsafe { PostMessageW(bar_raw as HWND, WM_SYNC_STATE, 0, 0) };
+        if ok == 0 {
+            SYNC_PENDING.with(|c| c.set(false));
+        }
+    } else {
+        SYNC_PENDING.with(|c| c.set(false));
+    }
+}
+
+fn install_win_event_hooks(bar_hwnd: HWND) {
+    HOOK_BAR_HWND.with(|c| c.set(bar_hwnd as isize));
+    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    unsafe {
+        let h1 = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            0,
+            Some(win_event_proc),
+            0,
+            0,
+            flags,
+        );
+        let h2 = SetWinEventHook(
+            EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_SYSTEM_MINIMIZEEND,
+            0,
+            Some(win_event_proc),
+            0,
+            0,
+            flags,
+        );
+        let h3 = SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            0,
+            Some(win_event_proc),
+            0,
+            0,
+            flags,
+        );
+        let h4 = SetWinEventHook(
+            EVENT_SYSTEM_CAPTURESTART,
+            EVENT_SYSTEM_CAPTUREEND,
+            0,
+            Some(win_event_proc),
+            0,
+            0,
+            flags,
+        );
+        HOOK_HANDLES.with(|c| c.set([h1, h2, h3, h4]));
+    }
+}
+
+fn remove_win_event_hooks() {
+    let handles = HOOK_HANDLES.with(|c| c.replace([0; 4]));
+    HOOK_BAR_HWND.with(|c| c.set(0));
+    SYNC_PENDING.with(|c| c.set(false));
+    for h in handles {
+        if h != 0 {
+            unsafe {
+                UnhookWinEvent(h);
+            }
+        }
+    }
+}
+
+fn wide_eq_ascii(buf: &[u16], s: &str) -> bool {
+    buf.len() == s.len() && buf.iter().zip(s.bytes()).all(|(&w, b)| w == b as u16)
+}
+
+fn is_above_window(top: HWND, target: HWND) -> bool {
+    if top.is_null() || target.is_null() || top == target {
+        return false;
+    }
+    unsafe {
+        let mut cur = GetWindow(top, GW_HWNDNEXT);
+        for _ in 0..128 {
+            if cur.is_null() {
+                return false;
+            }
+            if cur == target {
+                return true;
+            }
+            cur = GetWindow(cur, GW_HWNDNEXT);
+        }
+        false
+    }
+}
+
 fn is_foreground_fullscreen_on_bar(bar_hwnd: HWND, drop_hwnd: HWND) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -200,11 +366,12 @@ fn is_foreground_fullscreen_on_bar(bar_hwnd: HWND, drop_hwnd: HWND) -> bool {
             cls_buf.len() as i32,
         );
         if cls_len > 0 {
-            let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
-            if matches!(
-                cls.as_str(),
-                "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
-            ) {
+            let cls = &cls_buf[..cls_len as usize];
+            if wide_eq_ascii(cls, "Shell_TrayWnd")
+                || wide_eq_ascii(cls, "Shell_SecondaryTrayWnd")
+                || wide_eq_ascii(cls, "Progman")
+                || wide_eq_ascii(cls, "WorkerW")
+            {
                 return false;
             }
         }
@@ -403,6 +570,29 @@ impl AppState {
         }
     }
 
+    fn update_visibility_and_position(&mut self) {
+        let fs = !self.focused
+            && !self.native_menu_open
+            && is_foreground_fullscreen_on_bar(self.bar_hwnd, self.drop_hwnd);
+        if fs {
+            if !self.hidden_by_fullscreen {
+                self.hidden_by_fullscreen = true;
+                unsafe {
+                    ShowWindow(self.bar_hwnd, SW_HIDE);
+                    ShowWindow(self.drop_hwnd, SW_HIDE);
+                }
+            }
+            return;
+        }
+        if self.hidden_by_fullscreen {
+            self.hidden_by_fullscreen = false;
+            unsafe {
+                ShowWindow(self.bar_hwnd, 4); // SW_SHOWNOACTIVATE
+            }
+        }
+        self.sync_position();
+    }
+
     fn sync_position(&mut self) {
         let Some(r) = self.compute_bar_rect() else {
             return;
@@ -439,18 +629,21 @@ impl AppState {
                 self.reposition_dropdown();
             }
         } else if !self.native_menu_open {
-            // 始终把输入框维持在 Win11 任务栏（本身也是 HWND_TOPMOST）之上，点击其他窗口也不会被盖住
+            // 仅在任务栏跑到了输入框上方时才重新置顶，避免定时无条件 SetWindowPos 消耗 CPU/DWM
             // （原生右键菜单展开期间跳过，避免把菜单盖在下面）
             unsafe {
-                SetWindowPos(
-                    self.bar_hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0x0001 | 0x0002 | SWP_NOACTIVATE | SWP_SHOWWINDOW, // SWP_NOSIZE | SWP_NOMOVE
-                );
+                let tb = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+                if !tb.is_null() && !is_above_window(self.bar_hwnd, tb) {
+                    SetWindowPos(
+                        self.bar_hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0x0001 | 0x0002 | SWP_NOACTIVATE | SWP_SHOWWINDOW, // SWP_NOSIZE | SWP_NOMOVE
+                    );
+                }
             }
         }
     }
@@ -2227,6 +2420,16 @@ unsafe extern "system" fn bar_wnd_proc(
             });
             0
         }
+        WM_SYNC_STATE => {
+            SYNC_PENDING.with(|c| c.set(false));
+            with_state(|st| st.update_visibility_and_position());
+            // Windows 在点击任务栏/切前台后可能延迟几毫秒才把 Shell_TrayWnd 提到最顶层，
+            // 挂一个一次性短定时器兜底复检（触发即销毁，静默期 0 开销）。
+            unsafe {
+                SetTimer(hwnd, TIMER_Z_RECHECK, Z_RECHECK_DELAY_MS, None);
+            }
+            0
+        }
         WM_TIMER => {
             with_state(|st| match wparam {
                 TIMER_CARET => {
@@ -2236,27 +2439,11 @@ unsafe extern "system" fn bar_wnd_proc(
                     }
                 }
                 TIMER_POSITION => {
-                    let fs = !st.focused
-                        && !st.native_menu_open
-                        && is_foreground_fullscreen_on_bar(st.bar_hwnd, st.drop_hwnd);
-                    if fs {
-                        if !st.hidden_by_fullscreen {
-                            st.hidden_by_fullscreen = true;
-                            unsafe {
-                                ShowWindow(st.bar_hwnd, SW_HIDE);
-                                ShowWindow(st.drop_hwnd, SW_HIDE);
-                            }
-                        }
-                        return;
-                    }
-                    if st.hidden_by_fullscreen {
-                        st.hidden_by_fullscreen = false;
-                        unsafe {
-                            ShowWindow(st.bar_hwnd, 4); // SW_SHOWNOACTIVATE
-                        }
-                    }
-                    st.dark = st.resolve_dark();
-                    st.sync_position();
+                    st.update_visibility_and_position();
+                }
+                TIMER_Z_RECHECK => {
+                    unsafe { KillTimer(hwnd, TIMER_Z_RECHECK) };
+                    st.update_visibility_and_position();
                 }
                 TIMER_TOAST => {
                     st.toast = None;
@@ -2571,7 +2758,9 @@ unsafe extern "system" fn bar_wnd_proc(
                 UnregisterHotKey(hwnd, HOTKEY_FOCUS);
                 KillTimer(hwnd, TIMER_CARET);
                 KillTimer(hwnd, TIMER_POSITION);
+                KillTimer(hwnd, TIMER_Z_RECHECK);
                 KillTimer(hwnd, TIMER_INDEX_AUTO_REBUILD);
+                remove_win_event_hooks();
                 crate::settings::close_settings_window();
                 remove_tray_icon(hwnd);
                 PostQuitMessage(0);
@@ -3232,7 +3421,8 @@ pub fn run(cfg: AppConfig) {
         });
         trim_memory();
 
-        SetTimer(bar_hwnd, TIMER_POSITION, 250, None);
+        install_win_event_hooks(bar_hwnd);
+        SetTimer(bar_hwnd, TIMER_POSITION, POSITION_CHECK_MS, None);
         SetTimer(bar_hwnd, TIMER_INDEX_AUTO_REBUILD, INDEX_AUTO_REBUILD_CHECK_MS, None);
 
         let mut msg = std::mem::zeroed();
