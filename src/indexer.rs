@@ -38,11 +38,41 @@ struct IndexData {
     arke: Option<crate::arke_index::ArkeIndexSet>,
     source_dir: Option<PathBuf>,
     stats: IndexStats,
+    /// 自建索引上次完成重建的 Unix 时间戳（秒）
+    last_rebuilt_at: u64,
+    /// 最近一次触发自动重建的 Unix 时间戳（秒），用于失败冷却防刷
+    last_auto_attempt_at: u64,
 }
 
 #[derive(Clone, Default)]
 pub struct FileIndex {
     inner: Arc<RwLock<IndexData>>,
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn read_local_rebuilt_at(dir: &Path) -> u64 {
+    let status_path = crate::config::data_dir().join("index_status.json");
+    if let Ok(text) = std::fs::read_to_string(&status_path) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            let source = v.get("source").and_then(|x| x.as_str()).unwrap_or("");
+            let ts = v.get("updated_at").and_then(|x| x.as_u64()).unwrap_or(0);
+            if source.starts_with("自有") && ts > 0 {
+                return ts;
+            }
+        }
+    }
+    std::fs::metadata(dir.join("index.bin"))
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn write_status_file(
@@ -52,11 +82,8 @@ fn write_status_file(
     bytes: u64,
     pruned_dirs: usize,
     elapsed_ms: u64,
+    updated_at: u64,
 ) {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
     let obj = serde_json::json!({
         "status": status,
         "source": source,
@@ -64,7 +91,7 @@ fn write_status_file(
         "bytes": bytes,
         "pruned_dirs": pruned_dirs,
         "elapsed_ms": elapsed_ms,
-        "updated_at": ts,
+        "updated_at": updated_at,
     });
     let path = crate::config::data_dir().join("index_status.json");
     if let Ok(text) = serde_json::to_string_pretty(&obj) {
@@ -93,18 +120,51 @@ impl FileIndex {
         }
     }
 
+    /// 判断自建本地索引是否到达自动重建周期；若满足条件则原子记录本次尝试时间并返回 true。
+    pub fn try_claim_auto_rebuild(&self, interval_hours: u32) -> bool {
+        if interval_hours == 0 {
+            return false;
+        }
+        let now = now_unix_secs();
+        let interval_secs = u64::from(interval_hours).saturating_mul(3600);
+        let Ok(mut g) = self.inner.write() else {
+            return false;
+        };
+        if g.stats.indexing {
+            return false;
+        }
+        let local_dir = crate::config::data_dir();
+        if g.source_dir.as_deref() != Some(local_dir.as_path()) {
+            return false;
+        }
+        if g.last_rebuilt_at == 0 {
+            return false;
+        }
+        if now < g.last_rebuilt_at.saturating_add(interval_secs) {
+            return false;
+        }
+        // 失败冷却 5 分钟，避免异常情况下每分钟重复扫盘
+        if g.last_auto_attempt_at > 0 && now < g.last_auto_attempt_at.saturating_add(300) {
+            return false;
+        }
+        g.last_auto_attempt_at = now;
+        true
+    }
+
     /// 卸载当前 mmap 视图并删除本地 data\index.bin（释放文件句柄后再删）。
     pub fn clear_and_delete_local(&self) {
         if let Ok(mut g) = self.inner.write() {
             g.arke = None;
             g.source_dir = None;
             g.stats = IndexStats::default();
+            g.last_rebuilt_at = 0;
+            g.last_auto_attempt_at = 0;
         }
         let local_bin = crate::config::data_dir().join("index.bin");
         if local_bin.exists() {
             let _ = std::fs::remove_file(&local_bin);
         }
-        write_status_file("未建索引", "无", 0, 0, 0, 0);
+        write_status_file("未建索引", "无", 0, 0, 0, 0, now_unix_secs());
     }
 
     /// 启动时调用：优先 mmap 复用 Arke 目录索引，其次 mmap 复用 <exe_dir>\data\index.bin；
@@ -161,10 +221,16 @@ impl FileIndex {
                 let elapsed_ms = set.load_ms;
                 let file_count = set.indexes.len();
                 let has_meta = set.has_meta;
-                let label = if dir == crate::config::data_dir() {
+                let is_local = dir == crate::config::data_dir();
+                let label = if is_local {
                     "自有 (data\\index.bin)".to_string()
                 } else {
                     format!("Arke ({file_count} 库)")
+                };
+                let updated_at = if is_local {
+                    read_local_rebuilt_at(dir)
+                } else {
+                    now_unix_secs()
                 };
                 crate::log::info(format!(
                     "已 mmap 索引目录 {:?}: {} 个文件, {} 项, {} 字节, 元数据={}, 耗时 {}ms",
@@ -173,6 +239,9 @@ impl FileIndex {
                 if let Ok(mut g) = self.inner.write() {
                     g.arke = Some(set);
                     g.source_dir = Some(dir.to_path_buf());
+                    if is_local && updated_at > 0 {
+                        g.last_rebuilt_at = updated_at;
+                    }
                     g.stats = IndexStats {
                         indexing: false,
                         total_entries,
@@ -183,7 +252,15 @@ impl FileIndex {
                         has_meta,
                     };
                 }
-                write_status_file("索引完成", &label, total_entries, total_bytes, 0, elapsed_ms);
+                write_status_file(
+                    "索引完成",
+                    &label,
+                    total_entries,
+                    total_bytes,
+                    0,
+                    elapsed_ms,
+                    updated_at,
+                );
                 true
             }
             Err(e) => {
@@ -197,16 +274,22 @@ impl FileIndex {
     where
         F: Fn() + Send + 'static,
     {
+        let prev_ts = self
+            .inner
+            .read()
+            .map(|g| g.last_rebuilt_at)
+            .unwrap_or(0);
         if let Ok(mut g) = self.inner.write() {
             g.stats.indexing = true;
         }
-        write_status_file("索引中", "自有 (data\\index.bin)", 0, 0, 0, 0);
+        write_status_file("索引中", "自有 (data\\index.bin)", 0, 0, 0, 0, prev_ts);
         on_done();
 
         match crate::arke_build::build_to_file(cfg, local_bin) {
             Ok(summary) => {
                 let set = crate::arke_index::ArkeIndexSet::load_dir(&crate::config::data_dir()).ok();
                 let has_meta = set.as_ref().map(|s| s.has_meta).unwrap_or(false);
+                let now = now_unix_secs();
                 let label = format!(
                     "自有 (data\\index.bin {:.1}MB)",
                     summary.file_bytes as f64 / (1024.0 * 1024.0)
@@ -214,6 +297,8 @@ impl FileIndex {
                 if let Ok(mut g) = self.inner.write() {
                     g.arke = set;
                     g.source_dir = Some(crate::config::data_dir());
+                    g.last_rebuilt_at = now;
+                    g.last_auto_attempt_at = 0;
                     g.stats = IndexStats {
                         indexing: false,
                         total_entries: summary.total_nodes,
@@ -231,6 +316,7 @@ impl FileIndex {
                     summary.file_bytes,
                     summary.pruned_dirs,
                     summary.elapsed_ms,
+                    now,
                 );
             }
             Err(e) => {
@@ -238,7 +324,7 @@ impl FileIndex {
                 if let Ok(mut g) = self.inner.write() {
                     g.stats.indexing = false;
                 }
-                write_status_file("索引失败", "自有 (data\\index.bin)", 0, 0, 0, 0);
+                write_status_file("索引失败", "自有 (data\\index.bin)", 0, 0, 0, 0, prev_ts);
             }
         }
         on_done();

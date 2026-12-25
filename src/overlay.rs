@@ -71,7 +71,9 @@ const TIMER_POSITION: usize = 2;
 const TIMER_TOAST: usize = 3;
 const TIMER_SEARCH: usize = 4;
 const TIMER_INDEX_UNLOAD: usize = 5;
+const TIMER_INDEX_AUTO_REBUILD: usize = 6;
 const INDEX_IDLE_UNLOAD_MS: u32 = 30_000;
+const INDEX_AUTO_REBUILD_CHECK_MS: u32 = 60_000;
 const SEARCH_DEBOUNCE_MS: u32 = 250;
 
 const HOTKEY_FOCUS: i32 = 1;
@@ -1512,6 +1514,13 @@ impl AppState {
             }
             _ => {
                 self.context_menu_open = false;
+                if matches!(action, ActionKind::Url { .. })
+                    && matches!(item.badge.as_str(), "BING" | "BD" | "GOOG" | "GH")
+                    && !self.cfg.last_web_engine.eq_ignore_ascii_case(&item.badge)
+                {
+                    self.cfg.last_web_engine = item.badge.clone();
+                    self.cfg.save();
+                }
                 let keep_open = matches!(action, ActionKind::TcpProbe { .. });
                 if let Some(msg) = execute_action(&action, &self.cfg, self.bar_hwnd) {
                     self.set_toast(msg);
@@ -1532,6 +1541,16 @@ impl AppState {
         self.index.rebuild_async(self.cfg.clone(), move || unsafe {
             PostMessageW(hwnd as HWND, WM_INDEX_UPDATED, 0, 0);
         });
+    }
+
+    fn maybe_auto_rebuild_index(&self) {
+        let hours = self.cfg.index_rebuild_interval_hours;
+        if self.index.try_claim_auto_rebuild(hours) {
+            crate::log::info(format!(
+                "自建索引已超过自动重建周期（{hours} 小时），开始后台重建"
+            ));
+            self.trigger_rebuild_index();
+        }
     }
 
     fn handle_menu_cmd(&mut self, cmd: usize) {
@@ -2270,6 +2289,9 @@ unsafe extern "system" fn bar_wnd_proc(
                         trim_memory();
                     }
                 }
+                TIMER_INDEX_AUTO_REBUILD => {
+                    st.maybe_auto_rebuild_index();
+                }
                 _ => {}
             });
             0
@@ -2283,6 +2305,7 @@ unsafe extern "system" fn bar_wnd_proc(
                 if st.drop_visible {
                     st.reposition_dropdown();
                 }
+                st.maybe_auto_rebuild_index();
             });
             trim_memory();
             0
@@ -2510,6 +2533,8 @@ unsafe extern "system" fn bar_wnd_proc(
                     st.index.ensure_loaded_or_build(st.cfg.clone(), move || unsafe {
                         PostMessageW(hwnd as HWND, WM_INDEX_UPDATED, 0, 0);
                     });
+                } else {
+                    st.maybe_auto_rebuild_index();
                 }
             });
             0
@@ -2546,6 +2571,7 @@ unsafe extern "system" fn bar_wnd_proc(
                 UnregisterHotKey(hwnd, HOTKEY_FOCUS);
                 KillTimer(hwnd, TIMER_CARET);
                 KillTimer(hwnd, TIMER_POSITION);
+                KillTimer(hwnd, TIMER_INDEX_AUTO_REBUILD);
                 crate::settings::close_settings_window();
                 remove_tray_icon(hwnd);
                 PostQuitMessage(0);
@@ -3207,6 +3233,7 @@ pub fn run(cfg: AppConfig) {
         trim_memory();
 
         SetTimer(bar_hwnd, TIMER_POSITION, 250, None);
+        SetTimer(bar_hwnd, TIMER_INDEX_AUTO_REBUILD, INDEX_AUTO_REBUILD_CHECK_MS, None);
 
         let mut msg = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {

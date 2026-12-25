@@ -106,6 +106,9 @@ pub struct AppConfig {
     pub max_file_results: usize,
     /// 索引最大文件数上限（0 表示不限制；默认 500 万，避免截断漏盘）
     pub max_index_entries: usize,
+    /// 自建索引自动重建周期（小时，0 表示不自动重建，默认 0）
+    #[serde(default)]
+    pub index_rebuild_interval_hours: u32,
     /// 终端命令（用于 ssh / ping / telnet 等，留空优先 wt.exe 再回退 cmd.exe）
     pub terminal: String,
     /// 默认 SSH 用户名（可选，输入纯 IP 时自动补全）
@@ -114,6 +117,9 @@ pub struct AppConfig {
     pub putty_path: String,
     /// 文件搜索结果排序方式（持久化在 config.json）
     pub file_sort: FileSortMode,
+    /// 最近一次使用的网页搜索引擎标识（BING / BD / GOOG / GH），用于 WEB 搜索结果置顶
+    #[serde(default)]
+    pub last_web_engine: String,
     /// 启动默认模式（自动识别 / 文件搜索 / 网页搜索）
     pub default_mode: DefaultMode,
     /// 空输入框聚焦时是否自动展开模式选项（默认 false）
@@ -232,10 +238,12 @@ impl Default for AppConfig {
             ],
             max_file_results: 100,
             max_index_entries: 0,
+            index_rebuild_interval_hours: 0,
             terminal: String::new(),
             default_ssh_user: String::new(),
             putty_path: String::new(),
             file_sort: FileSortMode::default(),
+            last_web_engine: String::new(),
             default_mode: DefaultMode::default(),
             expand_on_focus: false,
             hide_tray_icon: true,

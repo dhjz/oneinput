@@ -382,6 +382,7 @@ struct SettingsApp {
     shortcut_inputs: Vec<(String, String, String)>,
     max_entries_text: String,
     max_results_text: String,
+    rebuild_interval_text: String,
     exclude_dirs_text: String,
     autostart: bool,
     status: String,
@@ -422,6 +423,7 @@ impl SettingsApp {
             .collect(),
             max_entries_text: format!("{}", cfg.max_index_entries),
             max_results_text: format!("{}", cfg.max_file_results),
+            rebuild_interval_text: format!("{}", cfg.index_rebuild_interval_hours),
             exclude_dirs_text: cfg.exclude_dirs.join("\n"),
             autostart: is_autostart_enabled(),
             all_drives,
@@ -490,6 +492,14 @@ impl SettingsApp {
         if let Ok(v) = self.max_results_text.trim().parse::<usize>() {
             self.cfg.max_file_results = v.clamp(10, 2000);
             self.max_results_text = format!("{}", self.cfg.max_file_results);
+        }
+        let ri = self.rebuild_interval_text.trim();
+        if ri.is_empty() {
+            self.cfg.index_rebuild_interval_hours = 0;
+            self.rebuild_interval_text = "0".to_string();
+        } else if let Ok(v) = ri.parse::<u32>() {
+            self.cfg.index_rebuild_interval_hours = v.min(720);
+            self.rebuild_interval_text = format!("{}", self.cfg.index_rebuild_interval_hours);
         }
         if self.selected_drives.len() == self.all_drives.len() || self.selected_drives.is_empty() {
             self.cfg.search_roots.clear();
@@ -831,6 +841,15 @@ impl App for SettingsApp {
                             ui.row().w(110.0).children(|ui| {
                                 ui.text_input(&mut self.max_results_text)
                                     .placeholder("100");
+                            });
+                        });
+
+                        ui.row().w_fill().h(1).bg(pal.divider);
+
+                        row_item(ui, pal, "自动重建周期（小时）", "仅自建索引生效，0 表示不自动重建", |ui| {
+                            ui.row().w(110.0).children(|ui| {
+                                ui.text_input(&mut self.rebuild_interval_text)
+                                    .placeholder("0");
                             });
                         });
 

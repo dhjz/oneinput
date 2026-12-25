@@ -594,8 +594,8 @@ impl RuleEngine {
                 (items, None, false)
             }
             InputMode::Translate => (Vec::new(), None, false),
-            InputMode::Web => (
-                vec![
+            InputMode::Web => {
+                let mut items = vec![
                     ResultItem {
                         title: format!("Bing 搜索 {input}"),
                         subtitle: String::new(),
@@ -636,10 +636,20 @@ impl RuleEngine {
                         },
                         alt_action: None, file_meta: None,
                     },
-                ],
-                None,
-                false,
-            ),
+                ];
+                if !cfg.last_web_engine.is_empty() {
+                    if let Some(pos) = items
+                        .iter()
+                        .position(|it| it.badge.eq_ignore_ascii_case(&cfg.last_web_engine))
+                    {
+                        if pos > 0 {
+                            let recent = items.remove(pos);
+                            items.insert(0, recent);
+                        }
+                    }
+                }
+                (items, None, false)
+            }
             InputMode::Rule(idx) => {
                 let mut items = Vec::new();
                 if let Some(rule) = self.rules.get(*idx) {
