@@ -1,6 +1,6 @@
 [package]
 name = "oneinput"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.89"
 description = "OneInput · Windows 11 任务栏置顶万能输入框（Rust + CPUI 0.4.3）"

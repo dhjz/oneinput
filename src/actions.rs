@@ -542,7 +542,10 @@ pub fn execute_action(action: &ActionKind, cfg: &AppConfig, hwnd: HWND) -> Optio
             shell_open(&dir.to_string_lossy());
             None
         }
-        ActionKind::RebuildIndex | ActionKind::ToggleSide => None,
+        ActionKind::RebuildIndex
+        | ActionKind::ToggleSide
+        | ActionKind::HttpStart { .. }
+        | ActionKind::HttpStopAll => None,
     }
 }
 

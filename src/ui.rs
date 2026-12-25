@@ -20,7 +20,7 @@ pub const DROP_FILE_ROW_H: f32 = 48.0;
 pub const DROP_TOOLBAR_H: f32 = 36.0;
 pub const DROP_PAD: f32 = 8.0;
 pub const DROP_FOOTER_H: f32 = 26.0;
-pub const DROP_MAX_ROWS: usize = 12;
+pub const DROP_MAX_ROWS: usize = 16;
 pub const DROP_MAX_LIST_H: f32 = 432.0; // 9 * 48 = 432px
 pub const SELECT_BOX_W: f32 = 48.0;
 pub const CLEAR_BTN_W: f32 = 24.0;
@@ -48,6 +48,8 @@ pub enum FileRowAction {
     CopyPath,
     CopyText,
     OpenUrl,
+    HttpCopyLan,
+    HttpStop,
 }
 
 impl FileRowAction {
@@ -58,6 +60,8 @@ impl FileRowAction {
             FileRowAction::CopyPath => "复制路径",
             FileRowAction::CopyText => "复制内容",
             FileRowAction::OpenUrl => "打开链接",
+            FileRowAction::HttpCopyLan => "复制局域网链接",
+            FileRowAction::HttpStop => "停止服务",
         }
     }
 
@@ -68,6 +72,8 @@ impl FileRowAction {
             FileRowAction::CopyPath => IconName::Link,
             FileRowAction::CopyText => IconName::Copy,
             FileRowAction::OpenUrl => IconName::Link,
+            FileRowAction::HttpCopyLan => IconName::Copy,
+            FileRowAction::HttpStop => IconName::Close,
         }
     }
 }
@@ -722,6 +728,23 @@ impl DropdownLayout {
         }
     }
 
+    pub fn http_action_buttons(row_r: Rect) -> [(FileRowAction, Rect); 2] {
+        let header_h = row_r.h.min(DROP_ROW_H);
+        let by = row_r.y + (header_h - ACTION_BTN_SIZE) * 0.5;
+        let right = row_r.x + row_r.w - 8.0;
+        let stop_r = Rect::new(right - ACTION_BTN_SIZE, by, ACTION_BTN_SIZE, ACTION_BTN_SIZE);
+        let copy_r = Rect::new(
+            stop_r.x - ACTION_BTN_GAP - ACTION_BTN_SIZE,
+            by,
+            ACTION_BTN_SIZE,
+            ACTION_BTN_SIZE,
+        );
+        [
+            (FileRowAction::HttpCopyLan, copy_r),
+            (FileRowAction::HttpStop, stop_r),
+        ]
+    }
+
     pub fn action_buttons(row_r: Rect) -> [(FileRowAction, Rect); 3] {
         let by = row_r.y + 4.0;
         let right = row_r.x + row_r.w - 8.0;
@@ -744,6 +767,12 @@ impl DropdownLayout {
             (FileRowAction::CopyPath, path_r),
         ]
     }
+}
+
+pub fn is_http_server_item(item: &ResultItem) -> bool {
+    item.badge == "HTTP"
+        && matches!(item.action, ActionKind::Url { .. })
+        && matches!(item.alt_action, Some(ActionKind::Copy { .. }))
 }
 
 pub fn is_qr_result_item(item: &ResultItem) -> bool {
@@ -1004,6 +1033,12 @@ impl DropdownFrameApp {
                 if is_qr_result_item(item) {
                     let has_open = matches!(item.alt_action, Some(ActionKind::Url { .. }));
                     for (act, br) in DropdownLayout::qr_action_buttons(g.rect, has_open) {
+                        if rect_contains(br, mx, my) {
+                            return Some((g.index, act));
+                        }
+                    }
+                } else if is_http_server_item(item) {
+                    for (act, br) in DropdownLayout::http_action_buttons(g.rect) {
                         if rect_contains(br, mx, my) {
                             return Some((g.index, act));
                         }
@@ -1368,6 +1403,7 @@ impl App for DropdownFrameApp {
                             };
 
                             let is_qr = !is_menu && is_qr_result_item(item);
+                            let is_http = !is_menu && is_http_server_item(item);
                             let qr_right_reserve = if is_qr {
                                 let has_open = matches!(item.alt_action, Some(ActionKind::Url { .. }));
                                 let btns = DropdownLayout::qr_action_buttons(row_r, has_open);
@@ -1391,6 +1427,39 @@ impl App for DropdownFrameApp {
                                         br.y + (br.h - 13.0) * 0.5,
                                         13.0,
                                         13.0,
+                                    );
+                                    p.icon(act.icon(), ir, btn_fg);
+                                }
+                                (btns.len() as f32) * (ACTION_BTN_SIZE + ACTION_BTN_GAP) + 8.0
+                            } else if is_http {
+                                let btns = DropdownLayout::http_action_buttons(row_r);
+                                for (act, br) in &btns {
+                                    let btn_hov = action_hover == Some((g.index, *act));
+                                    let is_stop = *act == FileRowAction::HttpStop;
+                                    let btn_bg = if btn_hov && is_stop {
+                                        pal.err.alpha(0.24)
+                                    } else if is_stop {
+                                        pal.err.alpha(0.10)
+                                    } else if btn_hov {
+                                        pal.accent.alpha(0.18)
+                                    } else if dark {
+                                        Color::hex(0xFFFFFF).alpha(0.08)
+                                    } else {
+                                        Color::hex(0x000000).alpha(0.05)
+                                    };
+                                    let btn_fg = if is_stop {
+                                        pal.err
+                                    } else if btn_hov {
+                                        pal.accent
+                                    } else {
+                                        pal.text_secondary
+                                    };
+                                    p.rounded(*br, 5.0, btn_bg);
+                                    let ir = Rect::new(
+                                        br.x + (br.w - 12.0) * 0.5,
+                                        br.y + (br.h - 12.0) * 0.5,
+                                        12.0,
+                                        12.0,
                                     );
                                     p.icon(act.icon(), ir, btn_fg);
                                 }
@@ -1465,7 +1534,10 @@ impl App for DropdownFrameApp {
                                     let sw = p.measure(sub_f, &shown_sub);
                                     p.text(
                                         sub_f,
-                                        (row_r.x + row_r.w - sw - 10.0, row_r.y + (row_r.h - 14.0) * 0.5),
+                                        (
+                                            row_r.x + row_r.w - sw - 10.0 - qr_right_reserve,
+                                            row_r.y + (row_r.h - 14.0) * 0.5,
+                                        ),
                                         &shown_sub,
                                         pal.text_muted,
                                     );

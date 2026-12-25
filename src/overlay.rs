@@ -28,7 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowW, FindWindowExW, GW_HWNDNEXT, GetCursorPos, GetForegroundWindow,
     GetMessageW, GetSystemMetrics, GetWindow, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST,
     IDC_ARROW, IDC_HAND, IDC_IBEAM,
-    IDI_APPLICATION, IMAGE_ICON, KillTimer, LoadCursorW, LoadIconW, LoadImageW, MF_SEPARATOR,
+    IDI_APPLICATION, IMAGE_ICON, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, LoadImageW, MF_SEPARATOR,
     MF_STRING, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSCREEN,
     SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
@@ -75,8 +75,9 @@ const TIMER_SEARCH: usize = 4;
 const TIMER_INDEX_UNLOAD: usize = 5;
 const TIMER_INDEX_AUTO_REBUILD: usize = 6;
 const TIMER_Z_RECHECK: usize = 7;
-const Z_RECHECK_DELAY_MS: u32 = 40;
-const POSITION_CHECK_MS: u32 = 2_000;
+const Z_RECHECK_DELAY_MS: u32 = 120;
+const Z_RECHECK_TICKS: u8 = 3;
+const POSITION_CHECK_MS: u32 = 500;
 const INDEX_IDLE_UNLOAD_MS: u32 = 30_000;
 const INDEX_AUTO_REBUILD_CHECK_MS: u32 = 60_000;
 const SEARCH_DEBOUNCE_MS: u32 = 250;
@@ -222,35 +223,25 @@ const EVENT_SYSTEM_CAPTURESTART: u32 = 0x0008;
 const EVENT_SYSTEM_CAPTUREEND: u32 = 0x0009;
 const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
 const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
-const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
-const OBJID_WINDOW: i32 = 0;
 const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
 
 thread_local! {
     static HOOK_BAR_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
-    static HOOK_HANDLES: std::cell::Cell<[isize; 4]> = const { std::cell::Cell::new([0; 4]) };
+    static HOOK_HANDLES: std::cell::Cell<[isize; 3]> = const { std::cell::Cell::new([0; 3]) };
     static SYNC_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static Z_RECHECK_LEFT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 unsafe extern "system" fn win_event_proc(
     _hook: isize,
-    event: u32,
-    hwnd: HWND,
-    id_object: i32,
-    id_child: i32,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
     _id_event_thread: u32,
     _dwms_event_time: u32,
 ) {
-    if event == EVENT_OBJECT_LOCATIONCHANGE {
-        if id_object != OBJID_WINDOW || id_child != 0 || hwnd.is_null() {
-            return;
-        }
-        let fg = unsafe { GetForegroundWindow() };
-        if hwnd != fg {
-            return;
-        }
-    }
     let already_pending = SYNC_PENDING.with(|c| {
         let p = c.get();
         if !p {
@@ -295,15 +286,6 @@ fn install_win_event_hooks(bar_hwnd: HWND) {
             flags,
         );
         let h3 = SetWinEventHook(
-            EVENT_OBJECT_LOCATIONCHANGE,
-            EVENT_OBJECT_LOCATIONCHANGE,
-            0,
-            Some(win_event_proc),
-            0,
-            0,
-            flags,
-        );
-        let h4 = SetWinEventHook(
             EVENT_SYSTEM_CAPTURESTART,
             EVENT_SYSTEM_CAPTUREEND,
             0,
@@ -312,12 +294,12 @@ fn install_win_event_hooks(bar_hwnd: HWND) {
             0,
             flags,
         );
-        HOOK_HANDLES.with(|c| c.set([h1, h2, h3, h4]));
+        HOOK_HANDLES.with(|c| c.set([h1, h2, h3]));
     }
 }
 
 fn remove_win_event_hooks() {
-    let handles = HOOK_HANDLES.with(|c| c.replace([0; 4]));
+    let handles = HOOK_HANDLES.with(|c| c.replace([0; 3]));
     HOOK_BAR_HWND.with(|c| c.set(0));
     SYNC_PENDING.with(|c| c.set(false));
     for h in handles {
@@ -371,6 +353,10 @@ fn is_foreground_fullscreen_on_bar(bar_hwnd: HWND, drop_hwnd: HWND) -> bool {
                 || wide_eq_ascii(cls, "Shell_SecondaryTrayWnd")
                 || wide_eq_ascii(cls, "Progman")
                 || wide_eq_ascii(cls, "WorkerW")
+                || wide_eq_ascii(cls, "Windows.UI.Core.CoreWindow")
+                || wide_eq_ascii(cls, "TopLevelWindowForOverflowXamlIsland")
+                || wide_eq_ascii(cls, "NotifyIconOverflowWindow")
+                || wide_eq_ascii(cls, "Xaml_WindowedPopupClass")
             {
                 return false;
             }
@@ -570,7 +556,7 @@ impl AppState {
         }
     }
 
-    fn update_visibility_and_position(&mut self) {
+    fn update_visibility_and_position(&mut self, force_topmost: bool) {
         let fs = !self.focused
             && !self.native_menu_open
             && is_foreground_fullscreen_on_bar(self.bar_hwnd, self.drop_hwnd);
@@ -586,14 +572,28 @@ impl AppState {
         }
         if self.hidden_by_fullscreen {
             self.hidden_by_fullscreen = false;
+            crate::log::info("fullscreen exit: restore bar");
             unsafe {
+                SetWindowPos(
+                    self.bar_hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0x0001 | 0x0002 | SWP_NOACTIVATE | SWP_SHOWWINDOW, // SWP_NOSIZE | SWP_NOMOVE
+                );
                 ShowWindow(self.bar_hwnd, 4); // SW_SHOWNOACTIVATE
             }
         }
-        self.sync_position();
+        self.sync_position_inner(force_topmost);
     }
 
     fn sync_position(&mut self) {
+        self.sync_position_inner(true);
+    }
+
+    fn sync_position_inner(&mut self, force_topmost: bool) {
         let Some(r) = self.compute_bar_rect() else {
             return;
         };
@@ -629,11 +629,19 @@ impl AppState {
                 self.reposition_dropdown();
             }
         } else if !self.native_menu_open {
-            // 仅在任务栏跑到了输入框上方时才重新置顶，避免定时无条件 SetWindowPos 消耗 CPU/DWM
-            // （原生右键菜单展开期间跳过，避免把菜单盖在下面）
+            // 事件驱动路径（force_topmost=true）无条件重新置顶，避免 Win11 开始菜单关闭后
+            // Shell_TrayWnd 处于异常 Z 序带导致 is_above_window() 误判而无法恢复；
+            // 周期兜底路径（force_topmost=false）仍按需置顶，保持静默期 0 次 SetWindowPos。
             unsafe {
-                let tb = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
-                if !tb.is_null() && !is_above_window(self.bar_hwnd, tb) {
+                let need_raise = if force_topmost {
+                    true
+                } else {
+                    let tb = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+                    !tb.is_null()
+                        && (IsWindowVisible(self.bar_hwnd) == 0
+                            || !is_above_window(self.bar_hwnd, tb))
+                };
+                if need_raise {
                     SetWindowPos(
                         self.bar_hwnd,
                         HWND_TOPMOST,
@@ -902,6 +910,8 @@ impl AppState {
             DROP_WIDTH_MENU
         } else if self.should_show_file_toolbar() {
             DROP_WIDTH_RESULTS
+        } else if self.mode == InputMode::Http {
+            520.0
         } else {
             380.0
         }
@@ -1049,6 +1059,74 @@ impl AppState {
             self.tr_results.clear();
         }
 
+        if self.mode == InputMode::Http {
+            let mut http_items = Vec::new();
+            let trimmed_path = q.trim_matches('"').trim();
+            if !trimmed_path.is_empty() && std::path::Path::new(trimmed_path).exists() {
+                http_items.push(ResultItem {
+                    title: format!("启动 HTTP 服务: {trimmed_path}"),
+                    subtitle: "回车启动".to_string(),
+                    badge: "START".to_string(),
+                    is_file: false,
+                    action: ActionKind::HttpStart {
+                        path: trimmed_path.to_string(),
+                    },
+                    alt_action: None,
+                    file_meta: None,
+                });
+            }
+            let running = crate::http_server::list();
+            for s in &running {
+                http_items.push(ResultItem {
+                    title: s.local_url(),
+                    subtitle: format!("{} · {}", s.lan_url(), s.display_root()),
+                    badge: "HTTP".to_string(),
+                    is_file: false,
+                    action: ActionKind::Url {
+                        url: s.local_url(),
+                    },
+                    alt_action: Some(ActionKind::Copy {
+                        text: s.local_url(),
+                    }),
+                    file_meta: None,
+                });
+            }
+            if running.len() >= 2 {
+                http_items.push(ResultItem {
+                    title: format!("停止全部 HTTP 服务 ({})", running.len()),
+                    subtitle: "关闭所有运行中端口".to_string(),
+                    badge: "STOP".to_string(),
+                    is_file: false,
+                    action: ActionKind::HttpStopAll,
+                    alt_action: None,
+                    file_meta: None,
+                });
+            }
+            if http_items.is_empty() {
+                http_items.push(ResultItem {
+                    title: "拖入文件/文件夹，或输入路径启动 HTTP 服务".to_string(),
+                    subtitle: format!("默认端口 {}", crate::http_server::BASE_PORT),
+                    badge: "HTTP".to_string(),
+                    is_file: false,
+                    action: ActionKind::Copy {
+                        text: String::new(),
+                    },
+                    alt_action: None,
+                    file_meta: None,
+                });
+            }
+            self.items = http_items;
+            if self.selected >= self.items.len() {
+                self.selected = 0;
+            }
+            let visible = DropdownFrameApp::visible_count_from(&self.items, self.scroll_offset).max(1);
+            let max_scroll = self.items.len().saturating_sub(visible);
+            if self.scroll_offset > max_scroll {
+                self.scroll_offset = max_scroll;
+            }
+            return;
+        }
+
         if self.mode == InputMode::Auto && items.is_empty() && !q.is_empty() && !self.search_pending {
             items.extend(web_fallback_items(q));
         }
@@ -1125,7 +1203,7 @@ impl AppState {
             self.reposition_dropdown();
         } else {
             self.render_bar();
-            if !self.query.trim().is_empty() {
+            if !self.query.trim().is_empty() || self.mode == InputMode::Http {
                 self.refresh_results();
                 self.drop_visible = true;
                 self.reposition_dropdown();
@@ -1149,7 +1227,7 @@ impl AppState {
             SetTimer(self.bar_hwnd, TIMER_CARET, 520, None);
         }
         self.render_bar();
-        if !self.query.trim().is_empty() {
+        if !self.query.trim().is_empty() || self.mode == InputMode::Http {
             self.refresh_results();
             self.drop_visible = true;
             self.reposition_dropdown();
@@ -1520,7 +1598,7 @@ impl AppState {
         }
         self.render_bar();
         // 有输入内容时展开结果面板；空输入框按 expand_on_focus 决定是否自动展开模式选项
-        if !self.query.trim().is_empty() {
+        if !self.query.trim().is_empty() || self.mode == InputMode::Http {
             self.drop_visible = true;
             self.refresh_results();
             self.reposition_dropdown();
@@ -1684,9 +1762,29 @@ impl AppState {
                 self.hide_focus();
             }
             ActionKind::Exec { ref command } if command == "__quit__" => {
+                crate::http_server::stop_all();
                 crate::settings::close_settings_window();
                 remove_tray_icon(self.bar_hwnd);
                 force_exit_self();
+            }
+            ActionKind::HttpStart { ref path } => {
+                match crate::http_server::start(std::path::Path::new(path)) {
+                    Ok(info) => {
+                        self.set_toast(format!("HTTP 服务已启动: {}", info.local_url()));
+                    }
+                    Err(e) => {
+                        self.set_toast(format!("启动失败: {e}"));
+                    }
+                }
+                self.refresh_results();
+                self.drop_visible = true;
+                self.reposition_dropdown();
+            }
+            ActionKind::HttpStopAll => {
+                let n = crate::http_server::stop_all();
+                self.set_toast(format!("已停止 {n} 个 HTTP 服务"));
+                self.refresh_results();
+                self.reposition_dropdown();
             }
             ActionKind::ToggleSide => {
                 self.context_menu_open = false;
@@ -1785,6 +1883,7 @@ impl AppState {
                 crate::actions::check_update_with_dialog();
             }
             MENU_QUIT => {
+                crate::http_server::stop_all();
                 crate::settings::close_settings_window();
                 remove_tray_icon(self.bar_hwnd);
                 force_exit_self();
@@ -2422,9 +2521,10 @@ unsafe extern "system" fn bar_wnd_proc(
         }
         WM_SYNC_STATE => {
             SYNC_PENDING.with(|c| c.set(false));
-            with_state(|st| st.update_visibility_and_position());
-            // Windows 在点击任务栏/切前台后可能延迟几毫秒才把 Shell_TrayWnd 提到最顶层，
-            // 挂一个一次性短定时器兜底复检（触发即销毁，静默期 0 开销）。
+            with_state(|st| st.update_visibility_and_position(true));
+            // Win11 开始菜单/任务栏关闭动画约 200~300ms，结束后才交回桌面置顶带。
+            // 挂一个有限次数的短定时器（120ms x 3，覆盖完整过渡期后立即 KillTimer，静默期 0 开销）。
+            Z_RECHECK_LEFT.with(|c| c.set(Z_RECHECK_TICKS));
             unsafe {
                 SetTimer(hwnd, TIMER_Z_RECHECK, Z_RECHECK_DELAY_MS, None);
             }
@@ -2439,11 +2539,18 @@ unsafe extern "system" fn bar_wnd_proc(
                     }
                 }
                 TIMER_POSITION => {
-                    st.update_visibility_and_position();
+                    st.update_visibility_and_position(true);
                 }
                 TIMER_Z_RECHECK => {
-                    unsafe { KillTimer(hwnd, TIMER_Z_RECHECK) };
-                    st.update_visibility_and_position();
+                    let left = Z_RECHECK_LEFT.with(|c| {
+                        let v = c.get().saturating_sub(1);
+                        c.set(v);
+                        v
+                    });
+                    if left == 0 {
+                        unsafe { KillTimer(hwnd, TIMER_Z_RECHECK) };
+                    }
+                    st.update_visibility_and_position(true);
                 }
                 TIMER_TOAST => {
                     st.toast = None;
@@ -2627,6 +2734,50 @@ unsafe extern "system" fn bar_wnd_proc(
                     st.focused = true;
                     st.drop_visible = true;
 
+                    if st.mode == InputMode::Http {
+                        let mut seen_dirs = std::collections::HashSet::new();
+                        let mut started = Vec::new();
+                        let mut first_err: Option<String> = None;
+                        for p in &paths {
+                            let path_obj = std::path::Path::new(p);
+                            let dir = match crate::http_server::resolve_serve_dir(path_obj) {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(e);
+                                    }
+                                    continue;
+                                }
+                            };
+                            if !seen_dirs.insert(dir.clone()) {
+                                continue;
+                            }
+                            match crate::http_server::start(&dir) {
+                                Ok(info) => started.push(info),
+                                Err(e) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                        if !started.is_empty() {
+                            if started.len() == 1 {
+                                st.set_toast(format!("HTTP 服务已启动: {}", started[0].local_url()));
+                            } else {
+                                let ports: Vec<String> =
+                                    started.iter().map(|s| s.port.to_string()).collect();
+                                st.set_toast(format!("已启动 {} 个服务: {}", started.len(), ports.join(", ")));
+                            }
+                        } else if let Some(e) = first_err {
+                            st.set_toast(format!("启动失败: {e}"));
+                        }
+                        st.refresh_results();
+                        st.drop_visible = true;
+                        st.reposition_dropdown();
+                        return;
+                    }
+
                     let is_qr_drop = st.mode == InputMode::Qr
                         && paths
                             .iter()
@@ -2754,6 +2905,7 @@ unsafe extern "system" fn bar_wnd_proc(
             0
         }
         WM_DESTROY => {
+            crate::http_server::stop_all();
             unsafe {
                 UnregisterHotKey(hwnd, HOTKEY_FOCUS);
                 KillTimer(hwnd, TIMER_CARET);
@@ -3094,6 +3246,41 @@ unsafe extern "system" fn drop_wnd_proc(
                                 st.hide_focus();
                             }
                         }
+                        FileRowAction::HttpCopyLan => {
+                            if let Some(port) = st
+                                .items
+                                .get(idx)
+                                .and_then(|it| match &it.action {
+                                    ActionKind::Url { url } => parse_http_port_from_url(url),
+                                    _ => None,
+                                })
+                            {
+                                if let Some(info) =
+                                    crate::http_server::list().into_iter().find(|s| s.port == port)
+                                {
+                                    let lan_url = info.lan_url();
+                                    copy_to_clipboard(st.bar_hwnd, &lan_url);
+                                    st.set_toast(format!("已复制: {lan_url}"));
+                                    unsafe { SetForegroundWindow(st.bar_hwnd) };
+                                }
+                            }
+                        }
+                        FileRowAction::HttpStop => {
+                            if let Some(port) = st
+                                .items
+                                .get(idx)
+                                .and_then(|it| match &it.action {
+                                    ActionKind::Url { url } => parse_http_port_from_url(url),
+                                    _ => None,
+                                })
+                            {
+                                crate::http_server::stop(port);
+                                st.set_toast(format!("已停止端口 {port}"));
+                                st.refresh_results();
+                                st.reposition_dropdown();
+                                unsafe { SetForegroundWindow(st.bar_hwnd) };
+                            }
+                        }
                         _ => {
                             if let Some(meta) = st.items.get(idx).and_then(|it| it.file_meta.clone())
                             {
@@ -3120,7 +3307,10 @@ unsafe extern "system" fn drop_wnd_proc(
                                         copy_to_clipboard(st.bar_hwnd, &meta.path);
                                         unsafe { SetForegroundWindow(st.bar_hwnd) };
                                     }
-                                    FileRowAction::CopyText | FileRowAction::OpenUrl => {}
+                                    FileRowAction::CopyText
+                                    | FileRowAction::OpenUrl
+                                    | FileRowAction::HttpCopyLan
+                                    | FileRowAction::HttpStop => {}
                                 }
                             }
                         }
@@ -3494,6 +3684,12 @@ fn push_qr_decode_rows(rows: &mut Vec<ResultItem>, label: &str, res: Result<Vec<
             });
         }
     }
+}
+
+fn parse_http_port_from_url(url: &str) -> Option<u16> {
+    let rest = url.strip_prefix("http://")?.trim_end_matches('/');
+    let (_, port_str) = rest.rsplit_once(':')?;
+    port_str.parse::<u16>().ok()
 }
 
 fn force_exit_self() -> ! {

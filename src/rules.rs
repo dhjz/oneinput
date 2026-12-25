@@ -71,6 +71,8 @@ pub enum ActionKind {
     RebuildIndex,
     OpenConfig,
     ToggleSide,
+    HttpStart { path: String },
+    HttpStopAll,
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +111,7 @@ pub enum InputMode {
     Qr,
     Translate,
     Web,
+    Http,
     Rule(usize),
 }
 
@@ -138,6 +141,7 @@ impl InputMode {
             InputMode::Qr => "qr".to_string(),
             InputMode::Translate => "translate".to_string(),
             InputMode::Web => "web".to_string(),
+            InputMode::Http => "http".to_string(),
             InputMode::Rule(i) => format!("rule:{i}"),
         }
     }
@@ -156,6 +160,7 @@ impl InputMode {
             InputMode::Qr => "码",
             InputMode::Translate => "翻译",
             InputMode::Web => "WEB",
+            InputMode::Http => "HTTP",
             InputMode::Rule(idx) => rules
                 .get(*idx)
                 .map(|r| {
@@ -183,6 +188,7 @@ impl InputMode {
             InputMode::Qr => "输入生成或拖入识别二维码",
             InputMode::Translate => "输入中/英文翻译...",
             InputMode::Web => "输入搜索关键词...",
+            InputMode::Http => "拖入文件/文件夹，或输入路径启动...",
             InputMode::Rule(_) => "输入规则参数...",
         }
     }
@@ -406,6 +412,13 @@ impl RuleEngine {
                 subtitle: String::new(),
                 badge: "WEB".to_string(),
             },
+            ModeOption {
+                mode: InputMode::Http,
+                label: "HTTP".to_string(),
+                title: "HTTP 静态服务".to_string(),
+                subtitle: String::new(),
+                badge: "HTTP".to_string(),
+            },
         ];
 
         for (i, rule) in self.rules.iter().enumerate() {
@@ -594,6 +607,7 @@ impl RuleEngine {
                 (items, None, false)
             }
             InputMode::Translate => (Vec::new(), None, false),
+            InputMode::Http => (Vec::new(), None, false),
             InputMode::Web => {
                 let mut items = vec![
                     ResultItem {

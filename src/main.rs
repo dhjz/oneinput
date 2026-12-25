@@ -4,6 +4,7 @@ mod actions;
 mod arke_build;
 mod arke_index;
 mod config;
+mod http_server;
 mod indexer;
 mod log;
 mod overlay;
